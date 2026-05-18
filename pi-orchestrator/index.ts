@@ -37,7 +37,6 @@ const ACTOR = "pi-main";
 const DEFAULT_LEASE_SECONDS = 15 * 60;
 const MAX_LEASE_SECONDS = 24 * 60 * 60;
 const MAX_OBJECTIVE_CHARS = 12_000;
-const DEFAULT_MAX_CONTINUATIONS = 200;
 const MAX_PROCESS_OUTPUT_BYTES = 50 * 1024 * 1024;
 const SNAPSHOT_THROTTLE = 25;
 const SAFE_ENV_KEYS = [
@@ -159,6 +158,24 @@ type CompletionProof = {
   why_complete?: string;
 };
 
+type GoalBudget = {
+  maxContinuations: number;
+  maxWallClockMs: number;
+  maxCostUsd: number;
+  checkpointEvery: number;
+  startedAt: number;
+  costAtStart: number;
+};
+
+const DEFAULT_GOAL_BUDGET: GoalBudget = {
+  maxContinuations: 50,
+  maxWallClockMs: 30 * 60_000,
+  maxCostUsd: 5,
+  checkpointEvery: 10,
+  startedAt: 0,
+  costAtStart: 0,
+};
+
 type Goal = {
   goal_id: string;
   objective: string;
@@ -173,6 +190,7 @@ type Goal = {
     requireNoRunningProcesses: boolean;
     allowCompleteWithoutTasks: boolean;
   };
+  budget: GoalBudget;
   created_at: number;
   updated_at: number;
   completed_at?: number;
@@ -421,6 +439,9 @@ function reconstruct(ctx: ExtensionContext, pi: ExtensionAPI) {
 
   if (state.goal && !state.goal.completion_policy) {
     state.goal.completion_policy = defaultCompletionPolicy();
+  }
+  if (state.goal && !state.goal.budget) {
+    state.goal.budget = { ...DEFAULT_GOAL_BUDGET, startedAt: Date.now(), costAtStart: 0 };
   }
 
   let markedLost = false;
@@ -1387,6 +1408,7 @@ function createOrReplaceGoal(
   pi: ExtensionAPI,
   objective: string,
   token_budget?: number,
+  budget?: Partial<Omit<GoalBudget, "startedAt" | "costAtStart">>,
 ): Goal {
   const goalId = randomUUID();
   const list = findOrCreateTaskList(
@@ -1403,6 +1425,12 @@ function createOrReplaceGoal(
     time_used_seconds: 0,
     task_list_id: list.id,
     completion_policy: defaultCompletionPolicy(),
+    budget: {
+      ...DEFAULT_GOAL_BUDGET,
+      ...budget,
+      startedAt: Date.now(),
+      costAtStart: 0,
+    },
     created_at: stamp(),
     updated_at: stamp(),
   };
@@ -1639,13 +1667,28 @@ async function maybeContinueIfIdle(pi: ExtensionAPI) {
   if (!ctx || !goal || goal.status !== "active") return;
   if (mutationInProgress || activeTurn || !ctx.isIdle()) return;
   if (ctx.hasPendingMessages()) return;
-  if (state.continuationCount >= DEFAULT_MAX_CONTINUATIONS) {
+  if (state.continuationCount >= goal.budget.maxContinuations) {
     goal.status = "paused";
     goal.stop_reason = "anti-spin maximum continuation count reached";
     state.lastStopReason = goal.stop_reason;
     if (ctx.hasUI) {
       ctx.ui.notify(
         "Goal paused: maximum continuation count reached.",
+        "warning",
+      );
+    }
+    syncActiveTools(pi);
+    appendSnapshot(pi, true);
+    return;
+  }
+  const elapsed = Date.now() - goal.budget.startedAt;
+  if (elapsed > goal.budget.maxWallClockMs) {
+    goal.status = "paused";
+    goal.stop_reason = "wall-clock budget exhausted";
+    state.lastStopReason = goal.stop_reason;
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `Goal paused: wall-clock budget exhausted (${Math.round(elapsed / 1000)}s).`,
         "warning",
       );
     }
@@ -1933,38 +1976,85 @@ export default function (pi: ExtensionAPI) {
           if (state.goal.status === "budget_limited") {
             // T1-03: explicit budget extension required.
             return notify(
-              "Goal is budget-limited. Use `/goal budget <n>` to extend.",
+              "Goal is budget-limited. Use `/goal budget set --continuations=N --wall=Ns --cost=N` to extend.",
               "warning",
             );
           }
-          state.goal.status = "active";
-          state.goal.stop_reason = undefined;
-          state.goal.updated_at = stamp();
-          state.lastAutoHadProgress = undefined;
-          // T1-02: clear continuation count on resume.
-          state.continuationCount = 0;
-          syncActiveTools(pi);
-          appendSnapshot(pi, true);
-          notify("Goal resumed.");
-          scheduleMaybeContinue(pi);
+          // Per-goal budget: refuse silent continuation-count reset on resume.
+          notify(
+            `Resume requires a new budget. Current state: ${state.continuationCount}/${state.goal.budget.maxContinuations} continuations spent. `
+            + `Run /goal budget set --continuations=N --wall=Ns --cost=N to extend before resuming.`,
+            "warning",
+          );
           return;
         }
         if (sub === "budget") {
           if (!state.goal) return notify("No goal.", "warning");
-          const n = Number(tail);
+          const budgetSub = tail.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+          const budgetTail = tail.slice(budgetSub.length).trim();
+          if (budgetSub === "set") {
+            // Parse --continuations=N --wall=Ns --cost=N flags
+            const contMatch = budgetTail.match(/--continuations=(\d+)/);
+            const wallMatch = budgetTail.match(/--wall=(\d+)s?/);
+            const costMatch = budgetTail.match(/--cost=([\d.]+)/);
+            const oldBudget = { ...state.goal.budget };
+            if (contMatch) {
+              const n = clampInt(Number(contMatch[1]), 1, 500, 50);
+              state.goal.budget.maxContinuations = n;
+            }
+            if (wallMatch) {
+              const ms = clampInt(Number(wallMatch[1]) * 1000, 60_000, 8 * 60 * 60_000, 30 * 60_000);
+              state.goal.budget.maxWallClockMs = ms;
+            }
+            if (costMatch) {
+              const c = Math.min(Math.max(Number(costMatch[1]), 0.1), 100);
+              state.goal.budget.maxCostUsd = c;
+            }
+            if (!contMatch && !wallMatch && !costMatch) {
+              return notify(
+                "Usage: /goal budget set --continuations=N --wall=Ns --cost=N",
+                "error",
+              );
+            }
+            const newBudget = { ...state.goal.budget };
+            pi.appendEntry("goal-budget-update", {
+              goalId: state.goal.goal_id,
+              oldBudget,
+              newBudget,
+              ratifiedBy: "user",
+            });
+            if (state.goal.status === "budget_limited" || state.goal.status === "paused") {
+              state.goal.status = "active";
+              state.goal.stop_reason = undefined;
+            }
+            state.goal.updated_at = stamp();
+            syncActiveTools(pi);
+            appendSnapshot(pi, true);
+            notify(
+              `Goal budget updated: maxContinuations=${newBudget.maxContinuations}, `
+              + `maxWallClockMs=${newBudget.maxWallClockMs}, maxCostUsd=${newBudget.maxCostUsd}.`,
+            );
+            scheduleMaybeContinue(pi);
+            return;
+          }
+          // Legacy: /goal budget <positive integer> sets token budget
+          const n = Number(budgetSub || tail);
           if (!Number.isFinite(n) || n <= 0) {
-            return notify("Usage: /goal budget <positive integer>", "error");
+            return notify(
+              "Usage: /goal budget set --continuations=N --wall=Ns --cost=N\n"
+              + "  or: /goal budget <positive integer> (token budget, legacy)",
+              "error",
+            );
           }
           state.goal.token_budget = clampInt(n, 1, 10_000_000, n);
           if (state.goal.status === "budget_limited") {
             state.goal.status = "active";
             state.goal.stop_reason = undefined;
-            state.continuationCount = 0;
           }
           state.goal.updated_at = stamp();
           syncActiveTools(pi);
           appendSnapshot(pi, true);
-          notify(`Goal budget set to ${state.goal.token_budget}.`);
+          notify(`Goal token budget set to ${state.goal.token_budget}.`);
           scheduleMaybeContinue(pi);
           return;
         }
@@ -2557,6 +2647,12 @@ export default function (pi: ExtensionAPI) {
         minimum: 1, maximum: 10_000_000,
         description: "Optional token budget, only if explicitly provided by the user.",
       })),
+      budget: Type.Optional(Type.Object({
+        maxContinuations: Type.Integer({ minimum: 1, maximum: 500 }),
+        maxWallClockMs: Type.Integer({ minimum: 60_000, maximum: 8 * 60 * 60_000 }),
+        maxCostUsd: Type.Number({ minimum: 0.1, maximum: 100 }),
+        checkpointEvery: Type.Integer({ minimum: 1, maximum: 100 }),
+      })),
       user_requested_goal_mode: Type.Boolean({
         description: "Must be true only if the user explicitly asked to create a durable goal.",
       }),
@@ -2575,7 +2671,12 @@ export default function (pi: ExtensionAPI) {
       }
       const err = validateObjective(params.objective);
       if (err) throw new Error(err);
-      const goal = createOrReplaceGoal(pi, params.objective, params.token_budget);
+      const goal = createOrReplaceGoal(
+        pi,
+        params.objective,
+        params.token_budget,
+        params.budget as Partial<Omit<GoalBudget, "startedAt" | "costAtStart">> | undefined,
+      );
       scheduleMaybeContinue(pi);
       return ok(`Created goal ${goal.goal_id}.`, { goal: clone(goal) });
     },
