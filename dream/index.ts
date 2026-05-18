@@ -200,10 +200,6 @@ function readJsonIfObject(file: string): Record<string, any> {
   return v && typeof v === "object" && !Array.isArray(v) ? v : {};
 }
 
-function isFiniteNum(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v);
-}
-
 // T2-01: bounded numeric coercion.
 function num(value: unknown, fallback: number, min: number, max: number): number {
   const n = Number(value);
@@ -636,51 +632,6 @@ function memoryTripwire(content: string): { ok: true } | { ok: false; reason: st
   return { ok: true };
 }
 
-// T1-04: balanced-brace scanner; finds the first complete top-level JSON
-// object even when surrounded by chatter. Greedy /\{[\s\S]*\}/ would match
-// across multiple objects and fail to parse.
-function findFirstJsonObject(text: string): string | undefined {
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escape = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (inString) {
-      if (escape) { escape = false; continue; }
-      if (c === "\\") { escape = true; continue; }
-      if (c === '"') inString = false;
-      continue;
-    }
-    if (c === '"') { inString = true; continue; }
-    if (c === "{") {
-      if (depth === 0) start = i;
-      depth++;
-    } else if (c === "}") {
-      depth--;
-      if (depth === 0 && start >= 0) return text.slice(start, i + 1);
-    }
-  }
-  return undefined;
-}
-
-function parseJsonObject(text: string): any {
-  const trimmed = text.trim()
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/```$/i, "")
-    .trim();
-  try { return JSON.parse(trimmed); }
-  catch {
-    const obj = findFirstJsonObject(trimmed);
-    if (obj) {
-      try { return JSON.parse(obj); }
-      catch { /* fall through */ }
-    }
-    throw new Error("dream subagent did not return JSON");
-  }
-}
-
 // =============================================================================
 // Pi invocation + subagent runner
 // =============================================================================
@@ -919,7 +870,7 @@ function buildMemoryInjectionBlock(
   settings: DreamSettings,
   query: string,
 ): { block: string; topicNames: string[] } {
-  const facts = selectRelevantFacts(query, settings.memoryDir, settings.injectTopicsK ?? 5);
+  const facts = selectRelevantFacts(query, pathsFor(settings.memoryDir).topicsDir, settings.injectTopicsK ?? 5);
   const topicNames: string[] = [];
   let block = `<pi-memory>\n${memoryMd.trim()}\n</pi-memory>`;
   for (const fact of facts) {
@@ -1125,7 +1076,7 @@ async function runDream(
     }
 
     // T3.6: evict oldest fact files when over the topic-count or byte cap.
-    runEviction(settings.memoryDir, {
+    runEviction(pathsFor(settings.memoryDir).topicsDir, {
       maxTopics: settings.maxTopics ?? 20,
       maxTotalBytes: settings.maxMemoryBytes ?? 512 * 1024,
     });
@@ -1251,6 +1202,9 @@ const lastInjectedHash = new Map<string, string>();
 export default function (pi: ExtensionAPI) {
   let autoRunning = false;
   let dreamController: AbortController | undefined;
+  // Track auto-run error classes per session so a recurring failure surfaces
+  // once (not every cycle) but a NEW failure mode still notifies.
+  const autoErrorClasses = new Set<string>();
 
   // T3.10: draft registry for memory_propose — TTL 30 min.
   const drafts = createDraftRegistry({ ttlMs: 30 * 60_000 });
@@ -1406,7 +1360,7 @@ export default function (pi: ExtensionAPI) {
           reviewed_at: now,
           text: d.payload.text,
         };
-        writeAtomic(join(settings.memoryDir, `${id}.md`), serializeFact(fact) + "\n");
+        writeAtomic(validateMemoryPath(settings.memoryDir, `${id}.md`), serializeFact(fact) + "\n");
         ctx.ui.notify(`Memory fact ${id} committed.`, "info");
         return;
       }
@@ -1476,8 +1430,17 @@ export default function (pi: ExtensionAPI) {
     ensureMemory(settings.memoryDir);
     const p = pathsFor(settings.memoryDir);
     let memoryMd = "";
-    try { memoryMd = fs.readFileSync(p.memoryFile, "utf8"); }
-    catch { return; }
+    try {
+      memoryMd = fs.readFileSync(p.memoryFile, "utf8");
+    } catch (err) {
+      // ENOENT is normal ("no memory yet"); any other error means the user
+      // expected memory injection but we silently skipped — surface it.
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") {
+        appendError(settings.memoryDir, `inject-${Date.now()}`, err);
+      }
+      return;
+    }
     if (!memoryMd.trim()) return;
 
     // Read-time defense too: hand-edited MEMORY.md must not become an
@@ -1539,16 +1502,12 @@ export default function (pi: ExtensionAPI) {
   // stale injections from earlier turns don't accumulate in the model's window.
   pi.on("context", async (event) => {
     const msgs = event.messages;
+    const isDreamMemory = (m: any) => m.role === "custom" && m.customType === "dream-memory";
     let lastIdx = -1;
     for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i].role === "custom" && (msgs[i] as any).customType === "dream-memory") {
-        lastIdx = i;
-        break;
-      }
+      if (isDreamMemory(msgs[i])) { lastIdx = i; break; }
     }
-    const filtered = msgs.filter(
-      (_m, i) => !(msgs[i].role === "custom" && (msgs[i] as any).customType === "dream-memory" && i !== lastIdx),
-    );
+    const filtered = msgs.filter((m, i) => !(isDreamMemory(m) && i !== lastIdx));
     return { messages: filtered };
   });
 
@@ -1588,6 +1547,14 @@ export default function (pi: ExtensionAPI) {
         updateDreamUi(ctx);
       } catch (error) {
         appendError(settings.memoryDir, `auto-${Date.now()}`, error);
+        const msg = error instanceof Error ? error.message : String(error);
+        // Dedupe by first 80 chars so a repeated 429/timeout doesn't spam,
+        // but a different failure (auth, ENOENT, validation) still surfaces.
+        const klass = msg.slice(0, 80);
+        if (!autoErrorClasses.has(klass)) {
+          autoErrorClasses.add(klass);
+          ctx.ui.notify(`dream auto-run failed: ${msg}`, "warning");
+        }
         updateDreamUi(ctx);
       } finally {
         if (dreamController === localController) dreamController = undefined;

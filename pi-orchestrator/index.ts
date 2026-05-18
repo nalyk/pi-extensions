@@ -27,7 +27,7 @@ import {
   resolve,
 } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { activeToolsFor, type OrchestratorMode } from "./tool-sets";
+import { activeToolsFor, ALL_ORCHESTRATOR_TOOLS, type OrchestratorMode } from "./tool-sets";
 import { createDraftRegistry } from "../_lib";
 
 // =============================================================================
@@ -138,7 +138,7 @@ type Store = {
   processes: ProcessTask[];
 };
 
-type GoalStatus = "active" | "paused" | "budget_limited" | "complete";
+type GoalStatus = "active" | "paused" | "abandoned" | "budget_limited" | "complete";
 type ValidationCommandProof = string | {
   command: string;
   exitCode?: number;
@@ -209,7 +209,6 @@ type PersistedState = {
   activeStartedAt?: number;
   lastAutoHadProgress?: boolean;
   lastStopReason?: string;
-  writesSinceSnapshot?: number;
 };
 
 type RuntimeEvent =
@@ -363,23 +362,22 @@ function markMutated(pi: ExtensionAPI) {
 }
 
 function maybeSnapshot(pi: ExtensionAPI, terminal = false): void {
-  state.writesSinceSnapshot = (state.writesSinceSnapshot ?? 0) + 1;
-  if (terminal || state.writesSinceSnapshot >= SNAPSHOT_THROTTLE) {
-    void appendSnapshot(pi, true);
-    state.writesSinceSnapshot = 0;
-  }
+  // Share the module-scope mutation counter with markMutated so the throttle
+  // is unified — previously this maintained a parallel `state.writesSinceSnapshot`
+  // counter that was never restored on reconstruct (effectively module-only state
+  // dressed up as persisted state).
+  if (terminal) appendSnapshot(pi, true);
+  else markMutated(pi);
 }
 
 function syncActiveTools(pi: ExtensionAPI): void {
-  const goalStatus = state.goal?.status as string | undefined;
-  const mode: OrchestratorMode = !state.goal
-    ? "idle"
-    : (goalStatus === "draft" || goalStatus === "proposed_complete")
-      ? "planning"
+  const status = state.goal?.status;
+  const mode: OrchestratorMode =
+    !state.goal || status === "complete" || status === "abandoned"
+      ? "idle"
       : "goal_active";
-  const allOrchestratorTools = activeToolsFor("goal_active");
   const current = pi.getActiveTools();
-  const nonOurs = current.filter((n) => !allOrchestratorTools.includes(n));
+  const nonOurs = current.filter((n) => !ALL_ORCHESTRATOR_TOOLS.includes(n));
   const ours = activeToolsFor(mode);
   pi.setActiveTools([...nonOurs, ...ours]);
 }
@@ -1285,16 +1283,18 @@ function readProcess(id: string, tailBytes = 20000) {
   const p = state.store.processes.find((x) => x.id === id);
   if (!p) throw new Error(`Unknown processTaskId ${id}`);
   const cap = clampInt(tailBytes, 1, 1_000_000, 20000);
-  let text = "";
+  // T1-01 convention: throw on read failure instead of returning the error
+  // text in the output field — that path was indistinguishable to the LLM
+  // from a process that actually printed "Cannot read output file …".
   try {
     statSync(p.output_file);
-    text = readFileSync(p.output_file).toString("utf8").slice(-cap);
+    const text = readFileSync(p.output_file).toString("utf8").slice(-cap);
     p.last_seen_at = iso();
+    return { process: p, output: text };
   } catch (e) {
-    text = `Cannot read output file ${p.output_file}: `
-      + (e instanceof Error ? e.message : String(e));
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new Error(`Cannot read output file ${p.output_file} for ${id}: ${msg}`);
   }
-  return { process: p, output: text };
 }
 
 function stopProcess(
@@ -1937,9 +1937,9 @@ export default function (pi: ExtensionAPI) {
         }
         if (sub === "resume") {
           if (!state.goal) return notify("No goal to resume.", "warning");
-          if (state.goal.status === "complete") {
+          if (state.goal.status === "complete" || state.goal.status === "abandoned") {
             return notify(
-              "Goal is complete; create a new /goal to continue.",
+              `Goal is ${state.goal.status}; create a new /goal to continue.`,
               "warning",
             );
           }
@@ -2755,8 +2755,8 @@ export default function (pi: ExtensionAPI) {
           details: { token, goalId: goal.goal_id },
         };
       }
-      // paused / abandoned
-      goal.status = params.status === "abandoned" ? "paused" : "paused";
+      // paused / abandoned — preserve the user's intent (status now includes "abandoned")
+      goal.status = params.status;
       goal.stop_reason = params.stop_reason?.trim() ?? params.status;
       goal.updated_at = stamp();
       syncActiveTools(pi);

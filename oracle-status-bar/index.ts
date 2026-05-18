@@ -54,7 +54,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { getSharedTrace, type TraceRollup } from "../_lib";
 import { startAnimationLoop } from "./animation";
-import { projectionGate, projectMonthly } from "./projection";
+import { projectMonthly } from "./projection";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -227,6 +227,15 @@ function progressBar(
   return fillChar.repeat(Math.max(0, filled)) + emptyChar.repeat(Math.max(0, empty));
 }
 
+// Context-pressure colour. Above 80% = error, above 60% = warning, otherwise
+// `lowColor` (success for fills/bars, muted for the percent label).
+function ctxColor(
+  percent: number,
+  lowColor: "success" | "muted" = "success",
+): "error" | "warning" | "success" | "muted" {
+  return percent > 80 ? "error" : percent > 60 ? "warning" : lowColor;
+}
+
 /**
  * Get thinking level color.
  */
@@ -299,7 +308,6 @@ class EmptyFooter implements Component {
 class TokenVelocityTracker {
   private samples: { ts: number; output: number }[] = [];
   private lastOutput = 0;
-  private lastTs = Date.now();
 
   /** Record a new output token count snapshot. */
   snap(currentOutput: number) {
@@ -312,7 +320,6 @@ class TokenVelocityTracker {
       this.samples = this.samples.filter(s => s.ts >= cutoff);
     }
     this.lastOutput = currentOutput;
-    this.lastTs = now;
   }
 
   /** Get current tokens/sec rate. */
@@ -349,7 +356,6 @@ class TokenVelocityTracker {
   reset() {
     this.samples = [];
     this.lastOutput = 0;
-    this.lastTs = Date.now();
   }
 }
 
@@ -563,7 +569,7 @@ class DashboardOverlay implements Component {
     // Context window section
     const ctxBarW = Math.max(20, Math.floor(W * 0.4));
     const ctxBar = progressBar(ctxPercent, ctxBarW, thm,
-      ctxPercent > 80 ? (t) => thm.fg("error", t) : ctxPercent > 60 ? (t) => thm.fg("warning", t) : (t) => thm.fg("success", t),
+      (t) => thm.fg(ctxColor(ctxPercent), t),
     );
     out.push(`  ${thm.fg("dim", "Context:")} ${ctxBar} ${thm.fg("muted", `${Math.round(ctxPercent)}%`)}`);
     out.push(`  ${thm.fg("dim", "Used:")} ${thm.fg("muted", fmtNum(ctxTokens))} / ${thm.fg("muted", fmtNum(ctxWindow))}  ·  ${thm.fg("dim", "Avg/turn:")} ${thm.fg("muted", fmtNum(Math.round(avgTurn)))}`);
@@ -716,14 +722,10 @@ export default function (pi: ExtensionAPI) {
       ctxPercent,
       ctxBarWidth,
       thm,
-      ctxPercent > 80
-        ? (t) => thm.fg("error", t)
-        : ctxPercent > 60
-          ? (t) => thm.fg("warning", t)
-          : (t) => thm.fg("success", t),
+      (t) => thm.fg(ctxColor(ctxPercent), t),
     );
     const ctxPct = thm.fg(
-      ctxPercent > 80 ? "error" : ctxPercent > 60 ? "warning" : "muted",
+      ctxColor(ctxPercent, "muted"),
       `${Math.round(ctxPercent)}%`,
     );
 
@@ -851,11 +853,7 @@ export default function (pi: ExtensionAPI) {
       ctxPercent,
       ctxBarWidth,
       thm,
-      ctxPercent > 80
-        ? (t) => thm.fg("error", t)
-        : ctxPercent > 60
-          ? (t) => thm.fg("warning", t)
-          : (t) => thm.fg("success", t),
+      (t) => thm.fg(ctxColor(ctxPercent), t),
     );
 
     const gitStr = cachedBranch
@@ -912,10 +910,16 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setFooter((tui, theme, footerData) => {
       // Capture TUI reference for animation loop
       activeTui = tui;
-      footerUnsub = footerData.onBranchChange(() => tui.requestRender());
+      // Capture this footer's branch subscription LOCALLY. The outer-scope
+      // `footerUnsub` was racing the new factory: if pi disposes the prior
+      // footer after this one has registered, the outer var has been
+      // overwritten and dispose() would cancel the WRONG subscription.
+      const localBranchUnsub = footerData.onBranchChange(() => tui.requestRender());
+      footerUnsub = localBranchUnsub;
       return {
         dispose() {
-          if (footerUnsub) { footerUnsub(); footerUnsub = null; }
+          localBranchUnsub();
+          if (footerUnsub === localBranchUnsub) footerUnsub = null;
           cancelAnimation();
         },
         invalidate() {},

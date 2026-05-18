@@ -81,6 +81,14 @@ function getOrCreate(sessionId: string): RecapSessionState {
 	return s;
 }
 
+// Persisted snapshot of session state. `recapInFlight` is a runtime guard —
+// persisting it risks pinning `true` if pi is killed mid-recap, which would
+// permanently block future recaps on resume.
+function persistState(pi: ExtensionAPI, s: RecapSessionState): void {
+	const { recapInFlight: _omit, ...persistable } = s;
+	pi.appendEntry(STATE_TYPE, { ...persistable, updatedAt: Date.now() });
+}
+
 const oneLine = (text: string): string =>
 	text
 		.replace(/^\s*※\s*recap:\s*/i, "")
@@ -414,7 +422,13 @@ async function showCapsuleOverlay(capsule: RecapCapsule, ctx: ExtensionContext |
 async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCommandContext, manual: boolean): Promise<RecapCapsule | null> {
 	const sid = ctx.sessionManager.getSessionId();
 	const s = getOrCreate(sid);
-	if (s.recapInFlight) return null;
+	if (s.recapInFlight) {
+		// Manual /recap should tell the user; auto-recap stays silent.
+		if (manual && ctx.hasUI) {
+			ctx.ui.notify("A recap is already in progress; please wait.", "info");
+		}
+		return null;
+	}
 	s.recapInFlight = true;
 	try {
 		const branch = ctx.sessionManager.getBranch() as SessionEntry[];
@@ -442,7 +456,7 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 		s.lastRecapSessionHash = sessionHash;
 		s.lastCapsule = capsule;
 		s.latestCheckpoint = checkpoint;
-		pi.appendEntry(STATE_TYPE, { ...s, updatedAt: Date.now() });
+		persistState(pi, s);
 		return capsule;
 	} finally {
 		s.recapInFlight = false;
@@ -498,6 +512,9 @@ export default function (pi: ExtensionAPI) {
 				Object.assign(s, entry.data);
 			}
 		}
+		// Older entries may have persisted `recapInFlight: true` from before
+		// persistState() filtered it out; clear it so a prior crash can't block.
+		s.recapInFlight = false;
 
 		// Auto recap is OFF by default, but an explicit /recap auto on|off choice should
 		// survive reload/resume. Older state entries do not have autoConfiguredByUser,
@@ -538,18 +555,31 @@ export default function (pi: ExtensionAPI) {
 			"info",
 		);
 
-		const checkpoint = await generateCheckpointFromMessages(pi, {
-			messages: event.preparation.messagesToSummarize,
-			cwd: ctx.cwd,
-			signal: event.signal,
-			model,
-			apiKey: auth.apiKey,
-			headers: auth.headers,
-		});
+		let checkpoint;
+		try {
+			checkpoint = await generateCheckpointFromMessages(pi, {
+				messages: event.preparation.messagesToSummarize,
+				cwd: ctx.cwd,
+				signal: event.signal,
+				model,
+				apiKey: auth.apiKey,
+				headers: auth.headers,
+			});
+		} catch (err) {
+			// We already promised the user a recap above. If the sub-LLM call fails
+			// (network, auth, abort, provider error), surface that so they don't
+			// silently get pi's default compaction instead.
+			const msg = err instanceof Error ? err.message : String(err);
+			if (ctx.hasUI) ctx.ui.notify(
+				`Recap failed during compaction; falling back to default summary: ${msg}`,
+				"warning",
+			);
+			return; // pi default compaction proceeds
+		}
 		if (!checkpoint) return; // pi default compaction proceeds
 
 		s.latestCheckpoint = checkpoint;
-		pi.appendEntry(STATE_TYPE, { ...s, updatedAt: Date.now() });
+		persistState(pi, s);
 
 		return {
 			compaction: {

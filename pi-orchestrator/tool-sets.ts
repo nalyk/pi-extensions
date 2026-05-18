@@ -1,31 +1,36 @@
-export type OrchestratorMode = "idle" | "planning" | "goal_active";
+export type OrchestratorMode = "idle" | "goal_active";
 
 const IDLE = [
   "get_goal",
   "TaskList",
   "TaskReadyList",
-];
-
-const PLANNING_ADDITIONAL = [
+  "TaskGet",
   "create_goal_draft",
-  "TaskCreate",
-  "TaskUpdate",
 ];
 
 const GOAL_ACTIVE_ADDITIONAL = [
-  "TaskDelete",
+  "TaskCreate",
+  "TaskUpdate",
+  "TaskClaim",
+  "TaskRelease",
   "TaskEvidenceAdd",
-  "TaskComplete",
   "ProcessTaskStart",
   "ProcessTaskStop",
   "ProcessTaskList",
-  "ProcessTaskOutput",
+  "ProcessTaskRead",
+  "ProcessTaskCleanup",
+  "TaskOutput",
+  "TaskStop",
   "update_goal_draft",
   "ratify_goal_completion",
 ];
 
+export const ALL_ORCHESTRATOR_TOOLS: readonly string[] = Object.freeze([
+  ...IDLE,
+  ...GOAL_ACTIVE_ADDITIONAL,
+]);
+
 export function activeToolsFor(mode: OrchestratorMode): string[] {
   if (mode === "idle") return IDLE.slice();
-  if (mode === "planning") return [...IDLE, ...PLANNING_ADDITIONAL];
-  return [...IDLE, ...PLANNING_ADDITIONAL, ...GOAL_ACTIVE_ADDITIONAL];
+  return [...IDLE, ...GOAL_ACTIVE_ADDITIONAL];
 }
