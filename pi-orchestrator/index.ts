@@ -1580,76 +1580,11 @@ function completionProblem(
 }
 
 function continuationPrompt(goal: Goal): string {
-  const taskListId = ensureGoalTaskList(goal);
-  const summary = taskListId ? taskListSummary(taskListId) : undefined;
-  const allTasks = taskListId
-    ? state.store.tasks.filter(
-        (t) => t.task_list_id === taskListId && t.status !== "deleted",
-      )
-    : [];
-  const ready = taskListId ? readyList(taskListId) : [];
-  const running = processesForGoal(goal.goal_id, ["running"]);
-  const selected = ready[0];
-
-  let taskGuidance: string[];
-  if (allTasks.length === 0) {
-    taskGuidance = [
-      `Task list: ${taskListId}`,
-      "The linked task list is empty. First inspect the objective/spec/workspace.",
-      "If the goal has 3+ meaningful actions, create concrete tasks with TaskCreate.",
-      "Add dependencies with TaskUpdate(addBlockedBy/addBlocks). Do not create tasks for a single trivial action.",
-    ];
-  } else if (selected) {
-    taskGuidance = [
-      `Task list: ${taskListId}`,
-      `Task board: ${summary?.completed ?? 0}/${summary?.total ?? allTasks.length} complete, ${summary?.blocked ?? 0} blocked, ${running.length} running processes.`,
-      `Next ready task: ${selected.id} v${selected.version} — ${selected.subject}`,
-      // T0-06: TaskClaim is the documented entrypoint for ownership/leases.
-      "Before doing task work, call TaskGet, then TaskClaim(taskId, expectedVersion=<v>, leaseSeconds=900). TaskClaim fails if another owner holds an active lease — wait or stop and report.",
-      "After commands/inspections/changes, call TaskEvidenceAdd with concrete proof. Only then TaskUpdate(status='completed').",
-      "After completing a task, call TaskReadyList or TaskList to choose/reconcile next work.",
-    ];
-  } else if (running.length) {
-    taskGuidance = [
-      `Task list: ${taskListId}`,
-      `No ready tasks; ${running.length} linked process task(s) are running: ${running.map((p) => `${p.id}:${p.command}`).join("; ")}.`,
-      "Monitor them with ProcessTaskRead/ProcessTaskList and add TaskEvidenceAdd to the relevant work task when results are known.",
-    ];
-  } else if (allTasks.every((t) =>
-      t.status === "completed"
-      || (t.status === "deleted" && t.deletion_reason))) {
-    taskGuidance = [
-      `Task list: ${taskListId}`,
-      "All linked tasks are terminal. Reconcile validation evidence and, if the objective is fully satisfied, call update_goal with a completion proof.",
-    ];
-  } else {
-    taskGuidance = [
-      `Task list: ${taskListId}`,
-      "No tasks are ready, no linked processes are running, and tasks are not all complete. Reconcile blockers/dependencies.",
-      "If reconciliation cannot produce new tasks, useful tool work, or a clear blocker explanation, stop and explain the blocker; do not spin.",
-    ];
-  }
-
   return [
-    "You are continuing an active persisted goal for this thread.",
-    "",
-    `Goal ID: ${goal.goal_id}`,
-    "Objective:",
-    goal.objective,
-    "",
-    "Task orchestration:",
-    ...taskGuidance.map((line) => `- ${line}`),
-    "",
-    "Current rules:",
-    "- Goal decides whether to continue; Pi Tasks decides what to continue with; evidence decides whether work is actually done.",
-    "- Continue from current workspace state and make one coherent unit of progress.",
-    "- Inspect files/state before modifying.",
-    "- Prefer small, reversible changes.",
-    "- Run validation checks relevant to the current task/objective whenever practical.",
-    "- If blocked by missing input, unsafe scope, external dependency, or repeated failed validation, stop and report the blocker; do not mark complete.",
-    "- Do not broaden scope beyond the persisted objective.",
-    `- If the goal is fully satisfied, call update_goal with status="complete" and expected_goal_id="${goal.goal_id}".`,
-    "- Before marking complete, provide completion_proof with criteria checked, completed tasks, validation commands/evidence, files changed/inspected, remaining known issues, and why no further continuation is needed.",
+    `You are continuing goal ${goal.goal_id}: ${goal.objective}.`,
+    `Budget: ${state.continuationCount}/${goal.budget.maxContinuations} continuations spent.`,
+    `Call TaskReadyList for the current work queue, ProcessTaskList for running processes, get_goal for goal status.`,
+    `Pick the single next action that makes the most measurable progress. When the goal looks complete, call update_goal_draft with status='ready_for_review'.`,
   ].join("\n");
 }
 
