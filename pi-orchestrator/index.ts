@@ -27,6 +27,7 @@ import {
   resolve,
 } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { activeToolsFor, type OrchestratorMode } from "./tool-sets";
 
 // =============================================================================
 // Constants
@@ -336,6 +337,20 @@ function markMutated(pi: ExtensionAPI) {
   // T2-05: throttle session-log writes; force-flush on lifecycle boundaries.
   mutationsSinceSnapshot++;
   if (mutationsSinceSnapshot >= SNAPSHOT_THROTTLE) appendSnapshot(pi, true);
+}
+
+function syncActiveTools(pi: ExtensionAPI): void {
+  const goalStatus = state.goal?.status as string | undefined;
+  const mode: OrchestratorMode = !state.goal
+    ? "idle"
+    : (goalStatus === "draft" || goalStatus === "proposed_complete")
+      ? "planning"
+      : "goal_active";
+  const allOrchestratorTools = activeToolsFor("goal_active");
+  const current = pi.getActiveTools();
+  const nonOurs = current.filter((n) => !allOrchestratorTools.includes(n));
+  const ours = activeToolsFor(mode);
+  pi.setActiveTools([...nonOurs, ...ours]);
 }
 
 function reconstruct(ctx: ExtensionContext, pi: ExtensionAPI) {
@@ -1350,6 +1365,7 @@ function accountUsage(pi: ExtensionAPI, ctx: ExtensionContext) {
         "warning",
       );
     }
+    syncActiveTools(pi);
   }
   goal.updated_at = stamp();
   // No appendSnapshot here — called frequently. Throttle handles persistence.
@@ -1396,6 +1412,7 @@ function createOrReplaceGoal(
   state.lastStopReason = undefined;
   state.lastAssistantTotalTokens = ctxRef ? assistantTokenTotal(ctxRef) : 0;
   state.lastAccountedAt = now();
+  syncActiveTools(pi);
   appendSnapshot(pi, true);
   return g;
 }
@@ -1632,6 +1649,7 @@ async function maybeContinueIfIdle(pi: ExtensionAPI) {
         "warning",
       );
     }
+    syncActiveTools(pi);
     appendSnapshot(pi, true);
     return;
   }
@@ -1646,6 +1664,7 @@ async function maybeContinueIfIdle(pi: ExtensionAPI) {
         "warning",
       );
     }
+    syncActiveTools(pi);
     appendSnapshot(pi, true);
     return;
   }
@@ -1686,6 +1705,7 @@ async function goalRuntimeApply(pi: ExtensionAPI, event: RuntimeEvent) {
           if (ctx?.hasUI) {
             ctx.ui.notify("Goal paused: user interrupt.", "warning");
           }
+          syncActiveTools(pi);
         }
         if (continuationTimer) {
           clearTimeout(continuationTimer);
@@ -1716,6 +1736,7 @@ async function goalRuntimeApply(pi: ExtensionAPI, event: RuntimeEvent) {
         state.goal.status = "paused";
         state.goal.stop_reason = `paused on ${event.reason}`;
         state.goal.updated_at = stamp();
+        syncActiveTools(pi);
       }
       activeTurn = false;
       if (continuationTimer) {
@@ -1792,6 +1813,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (event, ctx) => {
     ctxRef = ctx;
     reconstruct(ctx, pi);
+    syncActiveTools(pi);
     ensureDefaultList();
     void goalRuntimeApply(pi, {
       type: event.reason === "resume" ? "ThreadResumed" : "MaybeContinueIfIdle",
@@ -1895,6 +1917,7 @@ export default function (pi: ExtensionAPI) {
           state.goal.status = "paused";
           state.goal.stop_reason = "user pause";
           state.goal.updated_at = stamp();
+          syncActiveTools(pi);
           appendSnapshot(pi, true);
           notify("Goal paused.");
           return;
@@ -1920,6 +1943,7 @@ export default function (pi: ExtensionAPI) {
           state.lastAutoHadProgress = undefined;
           // T1-02: clear continuation count on resume.
           state.continuationCount = 0;
+          syncActiveTools(pi);
           appendSnapshot(pi, true);
           notify("Goal resumed.");
           scheduleMaybeContinue(pi);
@@ -1938,6 +1962,7 @@ export default function (pi: ExtensionAPI) {
             state.continuationCount = 0;
           }
           state.goal.updated_at = stamp();
+          syncActiveTools(pi);
           appendSnapshot(pi, true);
           notify(`Goal budget set to ${state.goal.token_budget}.`);
           scheduleMaybeContinue(pi);
@@ -1947,6 +1972,7 @@ export default function (pi: ExtensionAPI) {
           state.goal = undefined;
           state.continuationCount = 0;
           state.lastAutoHadProgress = undefined;
+          syncActiveTools(pi);
           appendSnapshot(pi, true);
           notify("Goal cleared.");
           return;
@@ -2628,6 +2654,7 @@ export default function (pi: ExtensionAPI) {
         state.lastAutoHadProgress = undefined;
         state.continuationCount = 0;
         state.lastStopReason = undefined;
+        syncActiveTools(pi);
         appendSnapshot(pi, true);
         if (ctxRef?.hasUI) {
           ctxRef.ui.notify(`Goal resumed: ${goal.goal_id.slice(0, 8)}`, "info");
@@ -2642,6 +2669,7 @@ export default function (pi: ExtensionAPI) {
       goal.completed_at = stamp();
       goal.completion_proof = proof;
       goal.updated_at = stamp();
+      syncActiveTools(pi);
       appendSnapshot(pi, true);
       if (ctxRef?.hasUI) {
         ctxRef.ui.notify(`Goal complete: ${goal.goal_id.slice(0, 8)}`, "info");
