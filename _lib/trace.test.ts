@@ -1,0 +1,60 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { Trace, type TraceEvent } from "./trace";
+
+describe("Trace", () => {
+  let trace: Trace;
+  beforeEach(() => {
+    trace = new Trace({ capacity: 4 });
+  });
+
+  it("appends events and exposes them in order", () => {
+    trace.record({ type: "turn_start", ts: 1, turnIndex: 0 });
+    trace.record({ type: "turn_end", ts: 2, turnIndex: 0, durationMs: 1, usage: u(10, 5) });
+    const events = trace.snapshot();
+    expect(events).toHaveLength(2);
+    expect(events[0].type).toBe("turn_start");
+  });
+
+  it("drops oldest events past capacity", () => {
+    for (let i = 0; i < 6; i++) {
+      trace.record({ type: "turn_start", ts: i, turnIndex: i });
+    }
+    const events = trace.snapshot();
+    expect(events).toHaveLength(4);
+    expect((events[0] as Extract<TraceEvent, { type: "turn_start" }>).turnIndex).toBe(2);
+  });
+
+  it("notifies subscribers on every record", () => {
+    const seen: TraceEvent[] = [];
+    const unsub = trace.subscribe((e) => seen.push(e));
+    trace.record({ type: "turn_start", ts: 1, turnIndex: 0 });
+    trace.record({ type: "turn_start", ts: 2, turnIndex: 1 });
+    expect(seen).toHaveLength(2);
+    unsub();
+    trace.record({ type: "turn_start", ts: 3, turnIndex: 2 });
+    expect(seen).toHaveLength(2);
+  });
+
+  it("rolls up usage from turn_end events", () => {
+    trace.record({ type: "turn_end", ts: 1, turnIndex: 0, durationMs: 100, usage: u(100, 20, 80, 0) });
+    trace.record({ type: "turn_end", ts: 2, turnIndex: 1, durationMs: 200, usage: u(50, 10, 40, 5) });
+    const r = trace.rollup();
+    expect(r.turnCount).toBe(2);
+    expect(r.totalInput).toBe(150);
+    expect(r.totalOutput).toBe(30);
+    expect(r.totalCacheRead).toBe(120);
+    expect(r.totalCacheWrite).toBe(5);
+    expect(r.cacheHitRate).toBeCloseTo(120 / (150 + 120));
+  });
+});
+
+function u(input: number, output: number, cacheRead = 0, cacheWrite = 0) {
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens: input + output + cacheRead + cacheWrite,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
