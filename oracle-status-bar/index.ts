@@ -491,6 +491,7 @@ class DashboardOverlay implements Component {
     private turnCount: number,
     private cachedBranch: string | undefined,
     private branchDirty: boolean,
+    private oracleState: OracleState | undefined,
   ) {}
 
   invalidate(): void {
@@ -569,6 +570,29 @@ class DashboardOverlay implements Component {
     out.push(`  ${thm.fg("dim", "Token Velocity:")} ${thm.fg(velColor, `${Math.round(velocity)} tok/s`)}`);
     if (spark) {
       out.push(`  ${thm.fg("accent", spark)}`);
+    }
+
+    out.push(thm.fg("dim", `  ${sep}`));
+
+    // Cache hit rate section
+    {
+      const events = this.oracleState?.trace.snapshot() ?? [];
+      const perTurnRates: number[] = events
+        .filter((e): e is Extract<typeof e, { type: "turn_end" }> => e.type === "turn_end")
+        .map(e => {
+          const u = e.usage;
+          const denom = u.input + u.cacheRead;
+          return denom > 0 ? u.cacheRead / denom : 0;
+        });
+      const overallHit = this.oracleState?.lastRollup.cacheHitRate ?? 0;
+      const cacheHitColor = overallHit >= 0.60 ? "success" : overallHit >= 0.30 ? "warning" : "error";
+      const cacheHitPct = overallHit > 0 ? `${(overallHit * 100).toFixed(0)}%` : "—";
+      const cacheSparkWidth = Math.min(30, Math.max(10, Math.floor(W * 0.3)));
+      const cacheSpark = perTurnRates.length > 0 ? sparkline(perTurnRates, cacheSparkWidth) : "";
+      out.push(`  ${thm.fg("dim", "Cache hit rate:")} ${thm.fg(cacheHitColor, cacheHitPct)}`);
+      if (cacheSpark) {
+        out.push(`  ${thm.fg(cacheHitColor, cacheSpark)}`);
+      }
     }
 
     out.push(thm.fg("dim", `  ${sep}`));
@@ -701,6 +725,12 @@ export default function (pi: ExtensionAPI) {
     const tokenStr = `${thm.fg("dim", "↑")}${thm.fg("muted", fmtNum(rollup?.totalInput ?? 0))}${thm.fg("dim", " ↓")}${thm.fg("muted", fmtNum(rollup?.totalOutput ?? 0))}`;
     const costStr = `${thm.fg("dim", "$")}${thm.fg("muted", (rollup?.totalCostUsd ?? 0).toFixed(3))}`;
 
+    // ── Cache hit rate cell ───────────────────────────────────────────────
+    const hit = state ? state.lastRollup.cacheHitRate : 0;
+    const hitText = hit > 0 ? `cache ${(hit * 100).toFixed(0)}%` : "cache —";
+    const hitColor = hit >= 0.60 ? "success" : hit >= 0.30 ? "warning" : "error";
+    const cacheStr = thm.fg(hitColor, hitText);
+
     // ── Revolutionary: Token velocity sparkline ──────────────────────────
     const velRate = velocityTracker.rate();
     const velSparkWidth = Math.max(6, Math.min(14, Math.floor(width * 0.1)));
@@ -732,7 +762,7 @@ export default function (pi: ExtensionAPI) {
       ctxPct,
     ];
     if (remainingStr) l1Parts.push(" ", remainingStr);
-    l1Parts.push(" ", tokenStr, " ", costStr);
+    l1Parts.push(" ", tokenStr, " ", costStr, " ", cacheStr);
     if (velStr) l1Parts.push(" ", velStr);
 
     const l1Core = l1Parts.join("");
@@ -1093,6 +1123,7 @@ export default function (pi: ExtensionAPI) {
           turnCount,
           cachedBranch,
           branchDirty,
+          state,
         );
 
         // Poll for live updates inside the dashboard and always clean up.
