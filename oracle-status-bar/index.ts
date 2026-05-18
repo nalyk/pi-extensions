@@ -54,6 +54,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { getSharedTrace } from "../_lib";
 import { startAnimationLoop } from "./animation";
+import { projectionGate, projectMonthly } from "./projection";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -461,19 +462,6 @@ class ActivityClassifier {
 
 class CostProjector {
   sessionStartTs = Date.now();
-  private totalCost = 0;
-
-  updateCost(cost: number) {
-    this.totalCost = cost;
-  }
-
-  /** Project monthly cost based on current session burn rate. */
-  projectMonthly(): number {
-    const elapsed = (Date.now() - this.sessionStartTs) / 1000 / 60 / 60 / 24; // days
-    if (elapsed < 0.001) return 0; // avoid division by zero
-    const dailyRate = this.totalCost / elapsed;
-    return dailyRate * 30;
-  }
 
   /** Get session duration in human-readable format. */
   sessionDuration(): string {
@@ -529,8 +517,9 @@ class DashboardOverlay implements Component {
     const remaining = this.predictor.estimateRemaining(ctxPercent, ctxWindow);
     const velocity = this.velocity.rate();
     const activity = this.classifier.getActivityInfo();
-    const monthlyCost = this.projector.projectMonthly();
     const sessionDur = this.projector.sessionDuration();
+    const elapsedMs = Date.now() - this.projector.sessionStartTs;
+    const monthlyCost = projectMonthly({ turnCount: this.turnCount, elapsedMs, totalCostUsd: stats.cost });
     const sparkData = this.velocity.getSparklineData(20, Math.min(30, Math.max(10, Math.floor(width * 0.3))));
     const spark = sparkline(sparkData, sparkData.length);
     const avgTurn = this.predictor.avgTurnCost();
@@ -586,8 +575,11 @@ class DashboardOverlay implements Component {
 
     // Cost section
     out.push(`  ${thm.fg("dim", "Session cost:")} ${thm.fg("muted", `$${stats.cost.toFixed(4)}`)}  ·  ${thm.fg("dim", "In:")} ${thm.fg("muted", fmtNum(stats.input))}  ·  ${thm.fg("dim", "Out:")} ${thm.fg("muted", fmtNum(stats.output))}`);
-    if (monthlyCost > 0) {
-      out.push(`  ${thm.fg("dim", "Projected monthly:")} ${monthlyCost < 10 ? thm.fg("success", `≈ $${monthlyCost.toFixed(2)}/mo`) : monthlyCost < 50 ? thm.fg("warning", `≈ $${monthlyCost.toFixed(2)}/mo`) : thm.fg("error", `≈ $${monthlyCost.toFixed(2)}/mo`)}`);
+    {
+      const projText = monthlyCost != null
+        ? (monthlyCost < 10 ? thm.fg("success", `≈ $${monthlyCost.toFixed(2)}/mo`) : monthlyCost < 50 ? thm.fg("warning", `≈ $${monthlyCost.toFixed(2)}/mo`) : thm.fg("error", `≈ $${monthlyCost.toFixed(2)}/mo`))
+        : thm.fg("muted", "—");
+      out.push(`  ${thm.fg("dim", "Projected monthly:")} ${projText}`);
     }
 
     out.push(thm.fg("dim", `  ${dsep}`));
@@ -771,10 +763,12 @@ export default function (pi: ExtensionAPI) {
       : "";
 
     // ── Revolutionary: Monthly cost projection ───────────────────────────
-    const monthlyCost = costProjector.projectMonthly();
-    const costProjStr = monthlyCost > 0 && turnCount >= 2
+    const monthlyCost = rollup != null
+      ? projectMonthly({ turnCount: rollup.turnCount, elapsedMs: Date.now() - (state?.sessionStartedAt ?? Date.now()), totalCostUsd: rollup.totalCostUsd })
+      : null;
+    const costProjStr = monthlyCost != null
       ? `${thm.fg("dim", "≈$")}${thm.fg("muted", `${monthlyCost.toFixed(1)}/mo`)}`
-      : "";
+      : `${thm.fg("dim", "≈$")}${thm.fg("muted", "—")}`;
 
     const l2LeftParts = [cwdStr];
     if (gitStr) l2LeftParts.push(" ", gitStr);
@@ -969,7 +963,6 @@ export default function (pi: ExtensionAPI) {
     const turnDelta = Math.max(0, ctxTokens - lastContextTokens);
     if (turnDelta > 0) contextPredictor.recordTurn(turnDelta);
     lastContextTokens = ctxTokens;
-    costProjector.updateCost(state?.lastRollup?.totalCostUsd ?? 0);
     void refreshBranch(eventCtx.cwd);
 
     activeTui?.requestRender();
@@ -1058,8 +1051,11 @@ export default function (pi: ExtensionAPI) {
           usage?.contextWindow ?? model?.contextWindow ?? 0,
         );
         const activity = activityClassifier.getActivityInfo();
-        const monthlyCost = costProjector.projectMonthly();
         const sessionDur = costProjector.sessionDuration();
+        const elapsedMs = Date.now() - costProjector.sessionStartTs;
+        const monthlyCost = rollup != null
+          ? projectMonthly({ turnCount: rollup.turnCount, elapsedMs, totalCostUsd: rollup.totalCostUsd })
+          : null;
         const avgTurn = contextPredictor.avgTurnCost();
 
         const lines = [
@@ -1070,7 +1066,7 @@ export default function (pi: ExtensionAPI) {
           `Est. remaining turns: ${remaining === 0 && (usage?.percent ?? 0) > 95 ? "⚠️ NEAR FULL" : `~${remaining}`}`,
           `Tokens: ↑${fmtNum(rollup?.totalInput ?? 0)} ↓${fmtNum(rollup?.totalOutput ?? 0)}`,
           `Cost: $${(rollup?.totalCostUsd ?? 0).toFixed(4)}`,
-          `Projected monthly: ${monthlyCost > 0 ? `≈ $${monthlyCost.toFixed(2)}/mo` : "N/A (need more data)"}`,
+          `Projected monthly: ${monthlyCost != null ? `≈ $${monthlyCost.toFixed(2)}/mo` : "—"}`,
           `Avg turn cost: ${fmtNum(Math.round(avgTurn))} tok`,
           `Turns: ${rollup?.turnCount ?? 0}`,
           `Session duration: ${sessionDur}`,
@@ -1107,14 +1103,12 @@ export default function (pi: ExtensionAPI) {
             // Update velocity samples while dashboard is open
             const currentOutput = state?.lastRollup?.totalOutput ?? 0;
             velocityTracker.snap(currentOutput);
-            costProjector.updateCost(state?.lastRollup?.totalCostUsd ?? 0);
 
             // Capture tui reference for auto-refresh
             tuiRef = tui as unknown as { requestRender: () => void };
             dashTimer = setInterval(() => {
               const snapshotOutput = state?.lastRollup?.totalOutput ?? 0;
               velocityTracker.snap(snapshotOutput);
-              costProjector.updateCost(state?.lastRollup?.totalCostUsd ?? 0);
               tuiRef?.requestRender();
             }, 500);
 
