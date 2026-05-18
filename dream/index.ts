@@ -9,6 +9,7 @@ import type {
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { wrapUntrusted, UNTRUSTED_GUIDANCE } from "../_lib";
 
 type DreamTaskStatus = "running" | "completed" | "failed" | "killed";
 type AnyCtx = ExtensionContext | ExtensionCommandContext;
@@ -60,7 +61,8 @@ interface DreamSettings {
   injectTopicsK: number;
   injectMaxBytes: number;
   maxBytesPerTopic: number;
-  injectMode: "message" | "systemPrompt";
+  injectMode: "customMessage" | "systemPrompt";
+  injectModeCacheBustingAcknowledged?: boolean;
   piBinary?: string;
 }
 
@@ -243,7 +245,7 @@ function getDreamSettings(cwd: string): DreamSettings {
   const dream = settings.dream ?? {};
   const configuredMemoryDir = dream.memoryDir ?? memory.dir;
   const piBinary = typeof dream.piBinary === "string" ? dream.piBinary : undefined;
-  return {
+  const result: DreamSettings = {
     autoMemory: memory.auto !== false && settings.autoMemory !== false,
     autoDream:  dream.auto  !== false && settings.autoDream  !== false,
     memoryDir:  path.resolve(cwd, configuredMemoryDir ?? path.join(".pi", "memory")),
@@ -261,9 +263,21 @@ function getDreamSettings(cwd: string): DreamSettings {
     injectTopicsK:      num(dream.injectTopicsK,                           DEFAULT_INJECT_TOPICS_K,       0,         50),
     injectMaxBytes:     num(dream.injectMaxBytes,                          DEFAULT_INJECT_MAX_BYTES,      1024,      256 * 1024),
     maxBytesPerTopic:   num(dream.maxBytesPerTopic,                        DEFAULT_MAX_BYTES_PER_TOPIC,   1024,      256 * 1024),
-    injectMode:         dream.injectMode === "systemPrompt" ? "systemPrompt" : "message",
+    injectMode:                         dream.injectMode === "systemPrompt" ? "systemPrompt" : "customMessage",
+    injectModeCacheBustingAcknowledged: dream.injectModeCacheBustingAcknowledged === true,
     piBinary,
   };
+  if (result.injectMode === "systemPrompt") {
+    console.warn(
+      "[dream] injectMode='systemPrompt' busts prompt cache every turn. " +
+        "Set 'injectModeCacheBustingAcknowledged': true in settings to silence this warning.",
+    );
+    if (!result.injectModeCacheBustingAcknowledged) {
+      console.warn("[dream] Falling back to 'customMessage' until acknowledgement is set.");
+      result.injectMode = "customMessage";
+    }
+  }
+  return result;
 }
 
 // =============================================================================
@@ -1307,7 +1321,6 @@ export default function (pi: ExtensionAPI) {
             content: task.summary,
             display: true,
             details: task,
-            excludeFromContext: true,
           },
           { deliverAs: "nextTurn" },
         );
@@ -1355,19 +1368,19 @@ export default function (pi: ExtensionAPI) {
     const { block, topicNames } = buildMemoryInjectionBlock(memoryMd, settings);
     const hash = sha1(block);
 
-    if (settings.injectMode === "systemPrompt") {
+    if (settings.injectMode === "systemPrompt" && settings.injectModeCacheBustingAcknowledged) {
       // Pi resets to the base system prompt when a handler returns undefined,
       // so systemPrompt mode must attach every user prompt. This is opt-in
       // because mutable memory in the system prompt is cache-hostile.
       return { systemPrompt: `${event.systemPrompt}\n\n${block}` };
     }
 
-    // Message mode is the pi-native default: the injected memory is persisted,
-    // visible, reconstructable on resume, and safe to dedupe because prior
-    // injected messages remain in session context.
+    // customMessage mode (default): inject memory as a custom message that is
+    // reconstructable on resume. The context filter (below) keeps only the most
+    // recent dream-memory message, so earlier ones don't accumulate in the window.
     const branchHasHash = ctx.sessionManager.getBranch().some((entry: any) =>
       entry?.type === "custom"
-      && entry?.customType === `${EXT}-memory`
+      && entry?.customType === "dream-memory"
       && entry?.data?.details?.hash === hash
     );
     if (lastInjectedHash.get(ctx.cwd) === hash || branchHasHash) {
@@ -1377,9 +1390,9 @@ export default function (pi: ExtensionAPI) {
     lastInjectedHash.set(ctx.cwd, hash);
     return {
       message: {
-        customType: `${EXT}-memory`,
-        content: block,
-        display: true,
+        customType: "dream-memory",
+        content: `${UNTRUSTED_GUIDANCE}\n\n${wrapUntrusted(block, { source: "dream-memory" })}`,
+        display: false,
         details: {
           hash,
           bytes: Buffer.byteLength(block, "utf8"),
@@ -1395,6 +1408,23 @@ export default function (pi: ExtensionAPI) {
   // at agent_end). session_shutdown drives a graceful cancellation.
   pi.on("session_shutdown", () => {
     dreamController?.abort();
+  });
+
+  // T3-04: keep only the most recent dream-memory message in context so that
+  // stale injections from earlier turns don't accumulate in the model's window.
+  pi.on("context", async (event) => {
+    const msgs = event.messages;
+    let lastIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === "custom" && (msgs[i] as any).customType === "dream-memory") {
+        lastIdx = i;
+        break;
+      }
+    }
+    const filtered = msgs.filter(
+      (_m, i) => !(msgs[i].role === "custom" && (msgs[i] as any).customType === "dream-memory" && i !== lastIdx),
+    );
+    return { messages: filtered };
   });
 
   pi.on("agent_end", async (_event, ctx) => {
@@ -1427,7 +1457,6 @@ export default function (pi: ExtensionAPI) {
             content: task.summary,
             display: true,
             details: task,
-            excludeFromContext: true,
           },
           { deliverAs: "nextTurn" },
         );
