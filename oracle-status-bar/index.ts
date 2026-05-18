@@ -52,6 +52,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { getSharedTrace } from "../_lib";
+import { createOracleState, disposeOracleState, type OracleState } from "./state";
 
 // ═════════════════════════════════════════════════════════════════════════════
 // CONSTANTS
@@ -653,21 +655,6 @@ export default function (pi: ExtensionAPI) {
     activeTui?.requestRender();
   };
 
-  // ── Compute session stats ────────────────────────────────────────────────
-  function getStats(ctx: ExtensionContext) {
-    let input = 0, output = 0, cost = 0, turns = 0;
-    for (const e of ctx.sessionManager.getBranch()) {
-      if (e.type === "message" && e.message.role === "assistant") {
-        const m = e.message as AssistantMessage;
-        input += m.usage?.input ?? 0;
-        output += m.usage?.output ?? 0;
-        cost += m.usage?.cost?.total ?? 0;
-        turns++;
-      }
-    }
-    return { input, output, cost, turns };
-  }
-
   // ── Build the full dual-line footer ─────────────────────────────────────
   function buildFullFooter(
     width: number,
@@ -677,7 +664,7 @@ export default function (pi: ExtensionAPI) {
     const thm = theme;
     const model = ctx.model;
     const thinking = pi.getThinkingLevel();
-    const stats = getStats(ctx);
+    const rollup = state?.lastRollup;
     const usage = ctx.getContextUsage();
     const ctxWindow = usage?.contextWindow ?? model?.contextWindow;
     const ctxPercent = usage?.percent ?? 0;
@@ -720,8 +707,8 @@ export default function (pi: ExtensionAPI) {
     );
 
     // Token stats
-    const tokenStr = `${thm.fg("dim", "↑")}${thm.fg("muted", fmtNum(stats.input))}${thm.fg("dim", " ↓")}${thm.fg("muted", fmtNum(stats.output))}`;
-    const costStr = `${thm.fg("dim", "$")}${thm.fg("muted", stats.cost.toFixed(3))}`;
+    const tokenStr = `${thm.fg("dim", "↑")}${thm.fg("muted", fmtNum(rollup?.totalInput ?? 0))}${thm.fg("dim", " ↓")}${thm.fg("muted", fmtNum(rollup?.totalOutput ?? 0))}`;
+    const costStr = `${thm.fg("dim", "$")}${thm.fg("muted", (rollup?.totalCostUsd ?? 0).toFixed(3))}`;
 
     // ── Revolutionary: Token velocity sparkline ──────────────────────────
     const velRate = velocityTracker.rate();
@@ -918,10 +905,10 @@ export default function (pi: ExtensionAPI) {
       timeFrame++;
 
       // ── Revolutionary: sample token velocity every 200ms ──────────────
-      const stats = getStats(ctx);
-      if (stats.output !== lastOutputTokens) {
-        velocityTracker.snap(stats.output);
-        lastOutputTokens = stats.output;
+      const currentOutput = state?.lastRollup?.totalOutput ?? 0;
+      if (currentOutput !== lastOutputTokens) {
+        velocityTracker.snap(currentOutput);
+        lastOutputTokens = currentOutput;
       }
 
       // Re-render every frame for smooth animation
@@ -933,10 +920,16 @@ export default function (pi: ExtensionAPI) {
   // EVENT HANDLERS
   // ═══════════════════════════════════════════════════════════════════════════
 
-  let ctx: ExtensionContext; // cached for dashboard access
+  let state: OracleState | undefined;
 
   pi.on("session_start", async (_event, sessionCtx) => {
-    ctx = sessionCtx;
+    const trace = getSharedTrace(pi);
+    state = createOracleState(trace);
+    state.unsubs.push(trace.subscribe(() => {
+      if (!state) return;
+      state.lastRollup = trace.rollup();
+      state.redrawRequested = true;
+    }));
     isWorking = false;
     spinnerIdx = 0;
     animFrame = 0;
@@ -975,16 +968,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_end", (_event, eventCtx) => {
     isWorking = false;
-    ctx = eventCtx;
 
     // ── Revolutionary: record per-turn context delta for prediction ─────
-    const stats = getStats(eventCtx);
     const usage = eventCtx.getContextUsage();
     const ctxTokens = usage?.tokens ?? lastContextTokens;
     const turnDelta = Math.max(0, ctxTokens - lastContextTokens);
     if (turnDelta > 0) contextPredictor.recordTurn(turnDelta);
     lastContextTokens = ctxTokens;
-    costProjector.updateCost(stats.cost);
+    costProjector.updateCost(state?.lastRollup?.totalCostUsd ?? 0);
     void refreshBranch(eventCtx.cwd);
 
     activeTui?.requestRender();
@@ -1007,6 +998,10 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", () => {
+    if (state) {
+      disposeOracleState(state);
+      state = undefined;
+    }
     stopTimer();
     activeTui = undefined;
   });
@@ -1059,7 +1054,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (arg === "stats" || arg === "status") {
-        const stats = getStats(cmdCtx);
+        const rollup = state?.lastRollup;
         const model = cmdCtx.model;
         const thinking = pi.getThinkingLevel();
         const usage = cmdCtx.getContextUsage();
@@ -1079,11 +1074,11 @@ export default function (pi: ExtensionAPI) {
           `Thinking: ${thinking}`,
           `Context: ${usage?.percent ?? "?"}% (${fmtNum(usage?.tokens ?? 0)} / ${fmtNum(model?.contextWindow ?? 0)})`,
           `Est. remaining turns: ${remaining === 0 && (usage?.percent ?? 0) > 95 ? "⚠️ NEAR FULL" : `~${remaining}`}`,
-          `Tokens: ↑${fmtNum(stats.input)} ↓${fmtNum(stats.output)}`,
-          `Cost: $${stats.cost.toFixed(4)}`,
+          `Tokens: ↑${fmtNum(rollup?.totalInput ?? 0)} ↓${fmtNum(rollup?.totalOutput ?? 0)}`,
+          `Cost: $${(rollup?.totalCostUsd ?? 0).toFixed(4)}`,
           `Projected monthly: ${monthlyCost > 0 ? `≈ $${monthlyCost.toFixed(2)}/mo` : "N/A (need more data)"}`,
           `Avg turn cost: ${fmtNum(Math.round(avgTurn))} tok`,
-          `Turns: ${stats.turns}`,
+          `Turns: ${rollup?.turnCount ?? 0}`,
           `Session duration: ${sessionDur}`,
           `Token velocity: ${Math.round(velRate)} tok/s`,
           `Activity: ${activity.icon} ${activity.label}`,
@@ -1098,10 +1093,9 @@ export default function (pi: ExtensionAPI) {
       // ── Revolutionary: Interactive dashboard overlay ────────────────────
       if (arg === "dashboard" || arg === "dash") {
         if (!cmdCtx.hasUI) return;
-        ctx = cmdCtx;
 
         const dashboard = new DashboardOverlay(
-          ctx,
+          cmdCtx,
           velocityTracker,
           contextPredictor,
           activityClassifier,
@@ -1117,16 +1111,16 @@ export default function (pi: ExtensionAPI) {
         try {
           await cmdCtx.ui.custom<void>((tui, _theme, _kb, done) => {
             // Update velocity samples while dashboard is open
-            const stats = getStats(ctx);
-            velocityTracker.snap(stats.output);
-            costProjector.updateCost(stats.cost);
+            const currentOutput = state?.lastRollup?.totalOutput ?? 0;
+            velocityTracker.snap(currentOutput);
+            costProjector.updateCost(state?.lastRollup?.totalCostUsd ?? 0);
 
             // Capture tui reference for auto-refresh
             tuiRef = tui as unknown as { requestRender: () => void };
             dashTimer = setInterval(() => {
-              const stats = getStats(ctx);
-              velocityTracker.snap(stats.output);
-              costProjector.updateCost(stats.cost);
+              const snapshotOutput = state?.lastRollup?.totalOutput ?? 0;
+              velocityTracker.snap(snapshotOutput);
+              costProjector.updateCost(state?.lastRollup?.totalCostUsd ?? 0);
               tuiRef?.requestRender();
             }, 500);
 
