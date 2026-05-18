@@ -2,6 +2,8 @@ import { complete } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder } from "@earendil-works/pi-coding-agent";
 import { Container, matchesKey, Text } from "@earendil-works/pi-tui";
+import { parseCheckpoint, formatCheckpoint, type SessionCheckpoint } from "./checkpoint";
+import { buildConversationText as buildConversationTextHelper } from "./conversation";
 
 const CUSTOM_TYPE = "recap";
 const STATE_TYPE = "recap-state";
@@ -139,7 +141,7 @@ const isRecapEntry = (entry: SessionEntry): boolean =>
 	|| (entry.type === "custom_message" && entry.customType === CUSTOM_TYPE)
 	|| (entry.type === "custom" && entry.customType === STATE_TYPE);
 
-const buildConversationText = (entries: SessionEntry[]): string => {
+const extractConversationLines = (entries: SessionEntry[]): string[] => {
 	const sections: string[] = [];
 
 	for (const entry of entries) {
@@ -162,8 +164,7 @@ const buildConversationText = (entries: SessionEntry[]): string => {
 		if (lines.length > 0) sections.push(lines.join("\n"));
 	}
 
-	const joined = sections.join("\n\n");
-	return joined.length > MAX_CONVERSATION_CHARS ? joined.slice(-MAX_CONVERSATION_CHARS) : joined;
+	return sections;
 };
 
 const userTurnCount = (entries: SessionEntry[]): number =>
@@ -179,18 +180,42 @@ const hashSessionState = (entries: SessionEntry[]): string => {
 	return (hash >>> 0).toString(16);
 };
 
-const buildRecapPrompt = (conversationText: string): string =>
-	[
-		"The user is returning to an interactive coding-agent session.",
-		"Create a Return Capsule: a compact re-entry artifact focused only on helping the user resume work instantly.",
-		"Return ONLY valid JSON with this exact shape:",
-		'{"title":"short title","oneLine":"under 40 words","status":"moving|blocked|waiting|done|risky","lastAction":"what just happened","nextAction":"best next useful action","resumePrompt":"a prompt the user can send to continue","filesTouched":["paths"],"toolsUsed":["tool names"],"blockers":["blockers or risks"],"confidence":0.0}',
-		"Rules: no markdown, no commentary outside JSON, no invented files, keep every string short, prioritize next action over history.",
-		"",
+function buildRecapPrompt(input: {
+	conversationText: string;
+	cwd: string;
+	gitBranch?: string;
+	toolCallLines: string;
+}): string {
+	return [
+		"You are a state-extraction assistant inside the recap extension.",
+		"Read the session transcript and emit ONE JSON object matching SessionCheckpoint (no surrounding prose).",
+		"Schema:",
+		"{",
+		'  "version": 1,',
+		'  "cwd": string,',
+		'  "gitBranch": string | undefined,',
+		'  "goal": string (<=140 chars, single sentence, what the user is trying to accomplish),',
+		'  "planSteps": string[] (<=6 short items, in execution order),',
+		'  "unresolvedToolCalls": string[] (tool calls that started but did not finish),',
+		'  "openFiles": string[] (file paths touched in this session),',
+		'  "lastDecision": string (<=140 chars, the most recent committed decision),',
+		'  "blockers": string[] (errors, missing data, awaiting-user items),',
+		'  "nextStep": string (<=140 chars, the single most useful next action),',
+		'  "confidence": number in [0,1] (how complete the above feels)',
+		"}",
+		"Rules:",
+		"- Extract, do not invent. If a field is unknown, use [] or empty string.",
+		"- Never output anything before the opening { or after the closing }.",
+		`Working directory: ${input.cwd}`,
+		input.gitBranch ? `Git branch: ${input.gitBranch}` : "",
+		"Tool calls observed:",
+		input.toolCallLines || "(none)",
+		"Session transcript:",
 		"<session>",
-		conversationText,
+		input.conversationText,
 		"</session>",
-	].join("\n");
+	].filter(Boolean).join("\n");
+}
 
 const extractJsonObject = (text: string): string | null => {
 	const stripped = text.replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
@@ -200,10 +225,31 @@ const extractJsonObject = (text: string): string | null => {
 	return stripped.slice(start, end + 1);
 };
 
-async function generateRecap(ctx: ExtensionContext | ExtensionCommandContext): Promise<RecapCapsule | null> {
+async function getGitBranch(pi: ExtensionAPI, cwd: string): Promise<string | undefined> {
+	try {
+		const r = await pi.exec("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], { timeout: 1500 });
+		const out = (r.stdout ?? "").trim();
+		return out || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function generateRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCommandContext): Promise<SessionCheckpoint | null> {
 	const branch = ctx.sessionManager.getBranch() as SessionEntry[];
-	const conversationText = buildConversationText(branch);
+	const lines = extractConversationLines(branch);
+	const conversationText = buildConversationTextHelper(lines, MAX_CONVERSATION_CHARS);
 	if (!conversationText.trim()) return null;
+
+	const cwd = ctx.cwd;
+	const gitBranch = await getGitBranch(pi, cwd);
+
+	const toolCallLinesList: string[] = [];
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message?.role === "assistant") {
+			toolCallLinesList.push(...toolCallLines(entry.message.content));
+		}
+	}
 
 	const model = ctx.model;
 	if (!model) {
@@ -221,13 +267,20 @@ async function generateRecap(ctx: ExtensionContext | ExtensionCommandContext): P
 		return null;
 	}
 
+	const prompt = buildRecapPrompt({
+		conversationText,
+		cwd,
+		gitBranch,
+		toolCallLines: toolCallLinesList.join("\n"),
+	});
+
 	const response = await complete(
 		model,
 		{
 			messages: [
 				{
 					role: "user" as const,
-					content: [{ type: "text" as const, text: buildRecapPrompt(conversationText) }],
+					content: [{ type: "text" as const, text: prompt }],
 					timestamp: Date.now(),
 				},
 			],
@@ -240,16 +293,27 @@ async function generateRecap(ctx: ExtensionContext | ExtensionCommandContext): P
 		.map((c) => c.text)
 		.join(" ");
 
-	try {
-		const json = extractJsonObject(text);
-		if (json) return normalizeCapsule(JSON.parse(json) as Partial<RecapCapsule>, oneLine(text));
-	} catch {
-		// Fall through to lossy fallback. Recap must never fail just because JSON did.
-	}
-
-	const fallback = oneLine(text);
-	return normalizeCapsule({ oneLine: fallback, lastAction: fallback, nextAction: "Continue from the current session state." }, fallback);
+	const json = extractJsonObject(text);
+	if (!json) return null;
+	return parseCheckpoint(json);
 }
+
+const capsuleFromCheckpoint = (checkpoint: SessionCheckpoint): RecapCapsule => {
+	const status: CapsuleStatus = checkpoint.blockers.length > 0 ? "blocked" : "moving";
+	const nextAction = checkpoint.nextStep || "Continue from the current session state.";
+	return {
+		title: checkpoint.goal.slice(0, 80) || "Return Capsule",
+		oneLine: checkpoint.goal.slice(0, 260) || "Session state captured.",
+		status,
+		lastAction: checkpoint.lastDecision || "Recent session progress was summarized.",
+		nextAction: nextAction.slice(0, 220),
+		resumePrompt: nextAction.slice(0, 300),
+		filesTouched: checkpoint.openFiles.slice(0, 6),
+		toolsUsed: checkpoint.unresolvedToolCalls.slice(0, 8),
+		blockers: checkpoint.blockers.slice(0, 4),
+		confidence: checkpoint.confidence,
+	};
+};
 
 function statusGlyph(status: CapsuleStatus): string {
 	switch (status) {
@@ -310,8 +374,9 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 	try {
 		const branch = ctx.sessionManager.getBranch() as SessionEntry[];
 		const sessionHash = hashSessionState(branch);
-		const capsule = await generateRecap(ctx);
-		if (!capsule) return null;
+		const checkpoint = await generateRecap(pi, ctx);
+		if (!checkpoint) return null;
+		const capsule = capsuleFromCheckpoint(checkpoint);
 		const recapText = capsule.oneLine;
 
 		if (!manual) {
@@ -324,7 +389,7 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 			customType: CUSTOM_TYPE,
 			content: recapText,
 			display: true,
-			details: { subtype: "post_turn_summary", manual, sessionHash, capsule },
+			details: { subtype: "post_turn_summary", manual, sessionHash, checkpoint },
 		});
 
 		state.lastRenderedWasRecap = true;
@@ -372,8 +437,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerMessageRenderer(CUSTOM_TYPE, (message, { expanded }, theme) => {
-		const details = message.details as { capsule?: RecapCapsule } | undefined;
-		const capsule = details?.capsule;
+		const details = message.details as { checkpoint?: SessionCheckpoint; capsule?: RecapCapsule } | undefined;
+		const checkpoint = details?.checkpoint;
+		const capsule = checkpoint ? capsuleFromCheckpoint(checkpoint) : (details?.capsule ?? null);
 		const content = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
 		const status = capsule?.status ?? "moving";
 		const color = statusColor(status);
