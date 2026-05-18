@@ -26,22 +26,6 @@ A dual-line animated status bar that replaces pi's default footer with a panoram
 
 All colours go through `theme.fg()` / `theme.bg()`, so the bar follows the active pi theme. The warm palette only activates above a context-pressure threshold.
 
-## Pricing overrides
-
-Custom or updated per-million prices live in `~/.pi/agent/settings.json`:
-
-```json
-{
-  "oracleStatusBar": {
-    "modelRates": {
-      "anthropic/claude-opus-4-7": { "input": 15, "output": 75, "cacheRead": 1.5, "cacheWrite": 18.75 }
-    }
-  }
-}
-```
-
-Use the provider/model id from `/model`. Overrides win over the built-in table.
-
 ## Dependencies
 
 - `@earendil-works/pi-ai` (types only)

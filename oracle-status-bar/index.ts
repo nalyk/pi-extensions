@@ -44,9 +44,6 @@
  * ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
@@ -59,31 +56,6 @@ import { getSharedTrace, type TraceRollup } from "../_lib";
 import { startAnimationLoop } from "./animation";
 import { projectionGate, projectMonthly } from "./projection";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
-
-// ═════════════════════════════════════════════════════════════════════════════
-// MODEL COST RATES (per million tokens)
-// ═════════════════════════════════════════════════════════════════════════════
-
-interface ModelRates { input: number; output: number; cacheRead: number; cacheWrite: number }
-
-function loadRateOverrides(): Record<string, ModelRates> {
-  const path = join(homedir(), ".pi", "agent", "settings.json");
-  if (!existsSync(path)) return {};
-  try {
-    const json = JSON.parse(readFileSync(path, "utf8"));
-    return json?.oracleStatusBar?.modelRates ?? {};
-  } catch {
-    return {};
-  }
-}
-
-/** Built-in per-million-token rates, merged with any user overrides at load time. */
-const MODEL_RATES: Record<string, ModelRates> = {
-  "anthropic/claude-opus-4-5":   { input: 15,   output: 75,   cacheRead: 1.50,  cacheWrite: 18.75 },
-  "anthropic/claude-sonnet-4-5": { input: 3,    output: 15,   cacheRead: 0.30,  cacheWrite: 3.75  },
-  "anthropic/claude-haiku-4-5":  { input: 0.80, output: 4,    cacheRead: 0.08,  cacheWrite: 1.00  },
-  ...loadRateOverrides(),
-};
 
 // ═════════════════════════════════════════════════════════════════════════════
 // CONSTANTS
