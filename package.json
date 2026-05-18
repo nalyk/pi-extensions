@@ -5,13 +5,13 @@
   "type": "module",
   "license": "MIT",
   "author": "nalyk",
-  "homepage": "https://github.com/your-github-username/pi-extensions#readme",
+  "homepage": "https://github.com/nalyk/pi-extensions#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/your-github-username/pi-extensions.git"
+    "url": "git+https://github.com/nalyk/pi-extensions.git"
   },
   "bugs": {
-    "url": "https://github.com/your-github-username/pi-extensions/issues"
+    "url": "https://github.com/nalyk/pi-extensions/issues"
   },
   "keywords": [
     "pi-package",

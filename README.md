@@ -20,20 +20,18 @@ A personal collection of four extensions for [pi-coding-agent](https://github.co
 
 ```bash
 # Recommended: pull straight from GitHub
-pi install git:github.com/your-github-username/pi-extensions
+pi install git:github.com/nalyk/pi-extensions
 
 # Or pin to a tag/branch
-pi install git:github.com/your-github-username/pi-extensions@v0.1.0
+pi install git:github.com/nalyk/pi-extensions@v0.2.0
 
 # Try once without installing
-pi -e git:github.com/your-github-username/pi-extensions
+pi -e git:github.com/nalyk/pi-extensions
 
 # Or after cloning, install by local path
-git clone https://github.com/your-github-username/pi-extensions.git
+git clone https://github.com/nalyk/pi-extensions.git
 pi install ./pi-extensions
 ```
-
-> Before pushing this repo, replace `your-github-username` with your actual GitHub handle in `package.json` (`homepage`, `repository.url`, `bugs.url`) and in the install commands above.
 
 After install, restart `pi` (or run `/reload`) and the four extensions become available.
 
@@ -45,7 +43,7 @@ Once installed, use `pi config` to toggle any of the four on or off without unin
 {
   "packages": [
     {
-      "source": "git:github.com/your-github-username/pi-extensions",
+      "source": "git:github.com/nalyk/pi-extensions",
       "extensions": [
         "oracle-status-bar/index.ts",
         "!dream/index.ts"
