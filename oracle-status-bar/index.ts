@@ -52,7 +52,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { getSharedTrace } from "../_lib";
+import { getSharedTrace, type TraceRollup } from "../_lib";
 import { startAnimationLoop } from "./animation";
 import { projectionGate, projectMonthly } from "./projection";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
@@ -122,6 +122,12 @@ type ActivityType = keyof typeof ACTIVITY_TYPES;
 // ═════════════════════════════════════════════════════════════════════════════
 // UTILITY FUNCTIONS
 // ═════════════════════════════════════════════════════════════════════════════
+
+function rollupHash(r: TraceRollup): string {
+  return `${r.turnCount}:${r.totalInput}:${r.totalCacheRead}:${r.totalCostUsd}`;
+}
+
+let lastDashboardHash: string | null = null;
 
 function rgb(r: number, g: number, b: number): string {
   return `\x1b[38;2;${r};${g};${b}m`;
@@ -1148,7 +1154,12 @@ export default function (pi: ExtensionAPI) {
 
             return {
               render(width: number): string[] {
-                dashboard.invalidate(); // force rebuild each frame
+                if (!state) return dashboard.render(width);
+                const h = rollupHash(state.lastRollup);
+                if (h !== lastDashboardHash) {
+                  dashboard.invalidate();
+                  lastDashboardHash = h;
+                }
                 return dashboard.render(width);
               },
               invalidate() { dashboard.invalidate(); },
