@@ -8,7 +8,7 @@ import { wrapUntrusted, UNTRUSTED_GUIDANCE } from "../_lib";
 
 const CUSTOM_TYPE = "recap";
 const STATE_TYPE = "recap-state";
-const AUTO_ENABLED_BY_DEFAULT = true;
+const AUTO_ENABLED_BY_DEFAULT = false;
 const MAX_CONVERSATION_CHARS = 60_000;
 
 const STATUS = ["moving", "blocked", "waiting", "done", "risky"] as const;
@@ -514,6 +514,13 @@ export default function (pi: ExtensionAPI) {
 
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		if (!auth.ok || !auth.apiKey) return;
+
+		const transcript = serializeConversation(convertToLlm(event.preparation.messagesToSummarize));
+		const approxTokens = transcript.length / 4;
+		if (ctx.hasUI) ctx.ui.notify(
+			`Recap will summarize ~${Math.round(approxTokens)} tokens (≈ a sub-LLM call). Disable with /recap auto off.`,
+			"info",
+		);
 
 		const checkpoint = await generateCheckpointFromMessages(pi, {
 			messages: event.preparation.messagesToSummarize,
