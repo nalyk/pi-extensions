@@ -1,6 +1,6 @@
 {
   "name": "pi-extensions",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A personal collection of pi-coding-agent extensions: oracle-status-bar, recap, dream, and pi-orchestrator.",
   "type": "module",
   "license": "MIT",
