@@ -59,6 +59,7 @@ interface DreamSettings {
   autoInject: boolean;
   injectTopicsK: number;
   injectMaxBytes: number;
+  maxBytesPerTopic: number;
   injectMode: "message" | "systemPrompt";
   piBinary?: string;
 }
@@ -82,6 +83,7 @@ const DEFAULT_MAX_TOPIC_BYTES_EACH = 50_000;
 const DEFAULT_MAX_TOPIC_BYTES_TOTAL = 200_000;
 const DEFAULT_MAX_GREP_BYTES = 1 * 1024 * 1024;
 const DEFAULT_INJECT_MAX_BYTES = 16 * 1024;
+const DEFAULT_MAX_BYTES_PER_TOPIC = 32 * 1024;
 const DEFAULT_INJECT_TOPICS_K = 3;
 const ELIGIBILITY_CACHE_MS = 60_000;
 const ERROR_LOG_ROTATE_BYTES = 1 * 1024 * 1024;
@@ -258,6 +260,7 @@ function getDreamSettings(cwd: string): DreamSettings {
     autoInject:         dream.autoInject !== false && settings.autoInject !== false,
     injectTopicsK:      num(dream.injectTopicsK,                           DEFAULT_INJECT_TOPICS_K,       0,         50),
     injectMaxBytes:     num(dream.injectMaxBytes,                          DEFAULT_INJECT_MAX_BYTES,      1024,      256 * 1024),
+    maxBytesPerTopic:   num(dream.maxBytesPerTopic,                        DEFAULT_MAX_BYTES_PER_TOPIC,   1024,      256 * 1024),
     injectMode:         dream.injectMode === "systemPrompt" ? "systemPrompt" : "message",
     piBinary,
   };
@@ -873,7 +876,7 @@ function buildMemoryInjectionBlock(
 ): { block: string; topicNames: string[] } {
   const topics = readTopics(
     settings.memoryDir,
-    settings.injectMaxBytes,
+    settings.maxBytesPerTopic ?? 32 * 1024,
     settings.injectMaxBytes,
   );
   const topicNames = Object.keys(topics).sort().slice(0, settings.injectTopicsK);
