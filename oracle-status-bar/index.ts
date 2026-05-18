@@ -897,6 +897,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── Apply the footer ────────────────────────────────────────────────────
   function applyFooter(ctx: ExtensionContext) {
+    if (footerUnsub) { footerUnsub(); footerUnsub = null; }
     if (!enabled) {
       ctx.ui.setFooter(undefined);
       return;
@@ -905,10 +906,10 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setFooter((tui, theme, footerData) => {
       // Capture TUI reference for animation loop
       activeTui = tui;
-      const unsub = footerData.onBranchChange(() => tui.requestRender());
+      footerUnsub = footerData.onBranchChange(() => tui.requestRender());
       return {
         dispose() {
-          unsub();
+          if (footerUnsub) { footerUnsub(); footerUnsub = null; }
           cancelAnimation();
         },
         invalidate() {},
@@ -940,6 +941,7 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════════════════════════════════════════
 
   let state: OracleState | undefined;
+  let footerUnsub: (() => void) | null = null;
 
   pi.on("session_start", async (_event, sessionCtx) => {
     const trace = getSharedTrace(pi);
@@ -1019,6 +1021,7 @@ export default function (pi: ExtensionAPI) {
       disposeOracleState(state);
       state = undefined;
     }
+    if (footerUnsub) { footerUnsub(); footerUnsub = null; }
     cancelAnimation();
     activeTui = undefined;
   });
