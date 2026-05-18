@@ -11,9 +11,11 @@ import type {
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { wrapUntrusted, UNTRUSTED_GUIDANCE } from "../_lib";
+import { Type } from "typebox";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { wrapUntrusted, UNTRUSTED_GUIDANCE, createDraftRegistry } from "../_lib";
 import { validateDreamOutput } from "./validate";
-import { parseFactFile, serializeFact, type MemoryFact } from "./fact";
+import { parseFactFile, serializeFact, type MemoryFact, type FactType } from "./fact";
 import { topK } from "./retrieve";
 import { selectEvictionVictims, type FactFileInfo } from "./evict";
 
@@ -1228,6 +1230,20 @@ const STATUS_COLORS = {
 } as const satisfies Record<DreamTaskStatus, "success" | "warning" | "error" | "info" | "muted" | "dim">;
 
 // =============================================================================
+// Tool schemas (module-level, created once)
+// =============================================================================
+const MemorySearchInput = Type.Object({
+  query: Type.String({ minLength: 1, maxLength: 280 }),
+  k: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
+});
+
+const MemoryProposeInput = Type.Object({
+  type: StringEnum(["preference", "decision", "todo", "context"] as const),
+  text: Type.String({ minLength: 4, maxLength: 800 }),
+  confidence: Type.Number({ minimum: 0, maximum: 1 }),
+});
+
+// =============================================================================
 // Default export
 // =============================================================================
 const lastInjectedHash = new Map<string, string>();
@@ -1235,6 +1251,9 @@ const lastInjectedHash = new Map<string, string>();
 export default function (pi: ExtensionAPI) {
   let autoRunning = false;
   let dreamController: AbortController | undefined;
+
+  // T3.10: draft registry for memory_propose — TTL 30 min.
+  const drafts = createDraftRegistry({ ttlMs: 30 * 60_000 });
 
   pi.registerMessageRenderer(EXT, (message, _options, theme) => {
     const task = message.details as DreamTask | undefined;
@@ -1259,10 +1278,49 @@ export default function (pi: ExtensionAPI) {
     return new Text(text, 0, 0);
   });
 
+  // T3.10: memory_search tool — LLM can retrieve relevant facts.
+  pi.registerTool({
+    name: "memory_search",
+    label: "Memory search",
+    description: "Search the dream memory store for facts relevant to a query.",
+    promptSnippet: "Retrieve previously-stored facts about the user's preferences, decisions, or context.",
+    promptGuidelines: ["Use memory_search when prior preferences or decisions might change your approach."],
+    parameters: MemorySearchInput,
+    async execute(_callId, params, _signal, _update, ctx) {
+      const settings = getDreamSettings(ctx.cwd);
+      const facts = selectRelevantFacts(params.query, settings.memoryDir, params.k ?? 5);
+      return {
+        content: [{ type: "text", text: facts.length ? facts.map(serializeFact).join("\n\n") : "(no matches)" }],
+        details: { facts },
+      };
+    },
+  });
+
+  // T3.10: memory_propose tool — LLM proposes a fact; user must accept via /dream accept <token>.
+  pi.registerTool({
+    name: "memory_propose",
+    label: "Propose memory fact",
+    description: "Propose adding a fact to the memory store. The user must accept it explicitly; this tool does NOT write.",
+    promptSnippet: "Propose a user preference, decision, or context note for persistence.",
+    promptGuidelines: ["Use memory_propose for explicit, user-confirmed facts only. Never speculate."],
+    parameters: MemoryProposeInput,
+    async execute(_callId, params, _signal, _update, ctx) {
+      const token = drafts.propose({ kind: "memory-add", payload: params });
+      ctx.ui.notify(
+        `dream: proposed ${params.type} fact (token ${token}). Run "/dream accept ${token}" to commit.`,
+        "info",
+      );
+      return {
+        content: [{ type: "text", text: `Draft token: ${token}. Awaiting user ratify.` }],
+        details: { token, draft: params },
+      };
+    },
+  });
+
   pi.registerCommand("dream", {
-    description: "Memory consolidation: /dream [dry-run|status|repair-lock|on|off|inject-on|inject-off|cancel]",
+    description: "Memory consolidation: /dream [dry-run|status|repair-lock|on|off|inject-on|inject-off|cancel|accept <token>|reject <token>]",
     getArgumentCompletions(prefix: string) {
-      return ["dry-run", "status", "repair-lock", "on", "off", "inject-on", "inject-off", "cancel"]
+      return ["dry-run", "status", "repair-lock", "on", "off", "inject-on", "inject-off", "cancel", "accept", "reject"]
         .filter((v) => v.startsWith(prefix))
         .map((v) => ({ value: v, label: v }));
     },
@@ -1331,9 +1389,38 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
+      // T3.10: accept / reject draft tokens from memory_propose.
+      const acceptMatch = sub.match(/^accept\s+(\S+)$/);
+      if (acceptMatch) {
+        const d = drafts.ratify<{ type: FactType; text: string; confidence: number }>(acceptMatch[1]);
+        if (!d) { ctx.ui.notify("Unknown or expired draft token.", "error"); return; }
+        const id = `fact-${Date.now().toString(36)}`;
+        const now = new Date().toISOString();
+        const fact: MemoryFact = {
+          id,
+          type: d.payload.type,
+          created: now,
+          updated: now,
+          source_sessions: [ctx.sessionManager.getSessionId()],
+          confidence: d.payload.confidence,
+          reviewed_at: now,
+          text: d.payload.text,
+        };
+        writeAtomic(join(settings.memoryDir, `${id}.md`), serializeFact(fact) + "\n");
+        ctx.ui.notify(`Memory fact ${id} committed.`, "info");
+        return;
+      }
+
+      const rejectMatch = sub.match(/^reject\s+(\S+)$/);
+      if (rejectMatch) {
+        drafts.reject(rejectMatch[1]);
+        ctx.ui.notify("Draft rejected.", "info");
+        return;
+      }
+
       if (sub !== "" && sub !== "dry-run") {
         ctx.ui.notify(
-          "Usage: /dream [dry-run|status|repair-lock|on|off|inject-on|inject-off|cancel]",
+          "Usage: /dream [dry-run|status|repair-lock|on|off|inject-on|inject-off|cancel|accept <token>|reject <token>]",
           "warning",
         );
         return;
