@@ -50,7 +50,8 @@ type RecapCapsule = {
 	confidence: number;
 };
 
-type RecapState = {
+
+interface RecapSessionState {
 	autoEnabled: boolean;
 	autoConfiguredByUser?: boolean;
 	lastRecapText: string;
@@ -59,17 +60,26 @@ type RecapState = {
 	lastCompletedTurnAt: number;
 	lastCapsule?: RecapCapsule;
 	latestCheckpoint?: SessionCheckpoint;
-};
+	recapInFlight: boolean;
+}
 
-const state: RecapState = {
-	autoEnabled: AUTO_ENABLED_BY_DEFAULT,
-	lastRecapText: "",
-	lastRecapSessionHash: "",
-	lastRenderedWasRecap: false,
-	lastCompletedTurnAt: 0,
-};
+const states = new Map<string, RecapSessionState>();
 
-let recapInFlight = false;
+function getOrCreate(sessionId: string): RecapSessionState {
+	let s = states.get(sessionId);
+	if (!s) {
+		s = {
+			autoEnabled: AUTO_ENABLED_BY_DEFAULT,
+			lastRecapText: "",
+			lastRecapSessionHash: "",
+			lastRenderedWasRecap: false,
+			lastCompletedTurnAt: 0,
+			recapInFlight: false,
+		};
+		states.set(sessionId, s);
+	}
+	return s;
+}
 
 const oneLine = (text: string): string =>
 	text
@@ -402,8 +412,10 @@ async function showCapsuleOverlay(capsule: RecapCapsule, ctx: ExtensionContext |
 }
 
 async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCommandContext, manual: boolean): Promise<RecapCapsule | null> {
-	if (recapInFlight) return null;
-	recapInFlight = true;
+	const sid = ctx.sessionManager.getSessionId();
+	const s = getOrCreate(sid);
+	if (s.recapInFlight) return null;
+	s.recapInFlight = true;
 	try {
 		const branch = ctx.sessionManager.getBranch() as SessionEntry[];
 		const sessionHash = hashSessionState(branch);
@@ -413,9 +425,9 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 		const recapText = capsule.oneLine;
 
 		if (!manual) {
-			if (state.lastRenderedWasRecap) return capsule;
-			if (state.lastRecapText === recapText) return capsule;
-			if (state.lastRecapSessionHash === sessionHash) return capsule;
+			if (s.lastRenderedWasRecap) return capsule;
+			if (s.lastRecapText === recapText) return capsule;
+			if (s.lastRecapSessionHash === sessionHash) return capsule;
 		}
 
 		pi.sendMessage({
@@ -425,15 +437,15 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 			details: { subtype: "post_turn_summary", manual, sessionHash, checkpoint },
 		});
 
-		state.lastRenderedWasRecap = true;
-		state.lastRecapText = recapText;
-		state.lastRecapSessionHash = sessionHash;
-		state.lastCapsule = capsule;
-		state.latestCheckpoint = checkpoint;
-		pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+		s.lastRenderedWasRecap = true;
+		s.lastRecapText = recapText;
+		s.lastRecapSessionHash = sessionHash;
+		s.lastCapsule = capsule;
+		s.latestCheckpoint = checkpoint;
+		pi.appendEntry(STATE_TYPE, { ...s, updatedAt: Date.now() });
 		return capsule;
 	} finally {
-		recapInFlight = false;
+		s.recapInFlight = false;
 	}
 }
 
@@ -479,17 +491,19 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		const sid = ctx.sessionManager.getSessionId();
+		const s = getOrCreate(sid);
 		for (const entry of ctx.sessionManager.getEntries() as SessionEntry[]) {
 			if (entry.type === "custom" && entry.customType === STATE_TYPE && entry.data && typeof entry.data === "object") {
-				Object.assign(state, entry.data);
+				Object.assign(s, entry.data);
 			}
 		}
 
-		// Auto recap is ON by default, but an explicit /recap auto on|off choice should
+		// Auto recap is OFF by default, but an explicit /recap auto on|off choice should
 		// survive reload/resume. Older state entries do not have autoConfiguredByUser,
 		// so they still fall back to the CLI flag/default instead of silently pinning
 		// stale pre-fix values forever.
-		if (!state.autoConfiguredByUser) state.autoEnabled = Boolean(pi.getFlag("recap-auto"));
+		if (!s.autoConfiguredByUser) s.autoEnabled = Boolean(pi.getFlag("recap-auto"));
 	});
 
 	// Keep recap messages human-facing; do not feed them back to the model as memory.
@@ -507,7 +521,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
-		if (!state.autoEnabled) return; // pi default compaction proceeds
+		const sid = ctx.sessionManager.getSessionId();
+		const s = getOrCreate(sid);
+		if (!s.autoEnabled) return; // pi default compaction proceeds
 
 		const model = ctx.model;
 		if (!model) return;
@@ -532,8 +548,8 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (!checkpoint) return; // pi default compaction proceeds
 
-		state.latestCheckpoint = checkpoint;
-		pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+		s.latestCheckpoint = checkpoint;
+		pi.appendEntry(STATE_TYPE, { ...s, updatedAt: Date.now() });
 
 		return {
 			compaction: {
@@ -545,13 +561,20 @@ export default function (pi: ExtensionAPI) {
 		};
 	});
 
-	pi.on("agent_start", () => {
-		state.lastRenderedWasRecap = false;
+	pi.on("agent_start", (_event, ctx) => {
+		const s = getOrCreate(ctx.sessionManager.getSessionId());
+		s.lastRenderedWasRecap = false;
 	});
 
-	pi.on("agent_end", () => {
-		state.lastCompletedTurnAt = Date.now();
-		state.lastRenderedWasRecap = false;
+	pi.on("agent_end", (_event, ctx) => {
+		const s = getOrCreate(ctx.sessionManager.getSessionId());
+		s.lastCompletedTurnAt = Date.now();
+		s.lastRenderedWasRecap = false;
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		const sid = ctx.sessionManager.getSessionId();
+		states.delete(sid);
 	});
 
 	pi.registerCommand("recap", {
@@ -561,27 +584,29 @@ export default function (pi: ExtensionAPI) {
 			return values.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
 		},
 		handler: async (args, ctx) => {
+			const sid = ctx.sessionManager.getSessionId();
+			const s = getOrCreate(sid);
 			const sub = args.trim().toLowerCase();
 			if (sub === "auto on" || sub === "on") {
-				state.autoEnabled = true;
-				state.autoConfiguredByUser = true;
-				pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+				s.autoEnabled = true;
+				s.autoConfiguredByUser = true;
+				pi.appendEntry(STATE_TYPE, { ...s, updatedAt: Date.now() });
 				if (ctx.hasUI) ctx.ui.notify("Auto recap enabled", "info");
 				return;
 			}
 			if (sub === "auto off" || sub === "off") {
-				state.autoEnabled = false;
-				state.autoConfiguredByUser = true;
-				pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+				s.autoEnabled = false;
+				s.autoConfiguredByUser = true;
+				pi.appendEntry(STATE_TYPE, { ...s, updatedAt: Date.now() });
 				if (ctx.hasUI) ctx.ui.notify("Auto recap disabled", "info");
 				return;
 			}
 			if (sub === "auto" || sub === "status") {
-				if (ctx.hasUI) ctx.ui.notify(`Auto recap is ${state.autoEnabled ? "enabled" : "disabled"}`, "info");
+				if (ctx.hasUI) ctx.ui.notify(`Auto recap is ${s.autoEnabled ? "enabled" : "disabled"}`, "info");
 				return;
 			}
 			if (sub === "resume") {
-				const checkpoint = state.latestCheckpoint;
+				const checkpoint = s.latestCheckpoint;
 				if (!checkpoint) {
 					if (ctx.hasUI) ctx.ui.notify("No checkpoint available; try /recap save first.", "warning");
 					return;
