@@ -1,14 +1,12 @@
 import { complete } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DynamicBorder } from "@earendil-works/pi-coding-agent";
+import { DynamicBorder, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { Container, matchesKey, Text } from "@earendil-works/pi-tui";
 import { parseCheckpoint, formatCheckpoint, type SessionCheckpoint } from "./checkpoint";
 import { buildConversationText as buildConversationTextHelper } from "./conversation";
 
 const CUSTOM_TYPE = "recap";
 const STATE_TYPE = "recap-state";
-const IDLE_MS = 45 * 1000;
-const MIN_USER_TURNS = 3;
 const AUTO_ENABLED_BY_DEFAULT = true;
 const MAX_CONVERSATION_CHARS = 60_000;
 
@@ -70,7 +68,6 @@ const state: RecapState = {
 };
 
 let recapInFlight = false;
-let idleTimer: NodeJS.Timeout | undefined;
 
 const oneLine = (text: string): string =>
 	text
@@ -167,9 +164,6 @@ const extractConversationLines = (entries: SessionEntry[]): string[] => {
 	return sections;
 };
 
-const userTurnCount = (entries: SessionEntry[]): number =>
-	entries.filter((e) => e.type === "message" && e.message?.role === "user").length;
-
 const hashSessionState = (entries: SessionEntry[]): string => {
 	const relevant = entries
 		.filter((e) => !isRecapEntry(e))
@@ -235,6 +229,35 @@ async function getGitBranch(pi: ExtensionAPI, cwd: string): Promise<string | und
 	}
 }
 
+async function callLlmForRecap(
+	prompt: string,
+	model: NonNullable<(ExtensionContext | ExtensionCommandContext)["model"]>,
+	apiKey: string,
+	headers: Record<string, string> | undefined,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const response = await complete(
+		model,
+		{
+			messages: [
+				{
+					role: "user" as const,
+					content: [{ type: "text" as const, text: prompt }],
+					timestamp: Date.now(),
+				},
+			],
+		},
+		{ apiKey, headers, reasoningEffort: "low", signal },
+	);
+
+	const text = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map((c) => c.text)
+		.join(" ");
+
+	return extractJsonObject(text);
+}
+
 async function generateRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCommandContext): Promise<SessionCheckpoint | null> {
 	const branch = ctx.sessionManager.getBranch() as SessionEntry[];
 	const lines = extractConversationLines(branch);
@@ -274,26 +297,34 @@ async function generateRecap(pi: ExtensionAPI, ctx: ExtensionContext | Extension
 		toolCallLines: toolCallLinesList.join("\n"),
 	});
 
-	const response = await complete(
-		model,
-		{
-			messages: [
-				{
-					role: "user" as const,
-					content: [{ type: "text" as const, text: prompt }],
-					timestamp: Date.now(),
-				},
-			],
-		},
-		{ apiKey: auth.apiKey, headers: auth.headers, reasoningEffort: "low" },
-	);
+	const json = await callLlmForRecap(prompt, model, auth.apiKey, auth.headers);
+	if (!json) return null;
+	return parseCheckpoint(json);
+}
 
-	const text = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map((c) => c.text)
-		.join(" ");
+async function generateCheckpointFromMessages(
+	pi: ExtensionAPI,
+	input: {
+		messages: any[];
+		cwd: string;
+		signal: AbortSignal;
+		model: NonNullable<(ExtensionContext | ExtensionCommandContext)["model"]>;
+		apiKey: string;
+		headers: Record<string, string> | undefined;
+	},
+): Promise<SessionCheckpoint | null> {
+	const transcript = serializeConversation(convertToLlm(input.messages));
+	if (!transcript.trim()) return null;
 
-	const json = extractJsonObject(text);
+	const gitBranch = await getGitBranch(pi, input.cwd);
+	const prompt = buildRecapPrompt({
+		conversationText: transcript,
+		cwd: input.cwd,
+		gitBranch,
+		toolCallLines: "",
+	});
+
+	const json = await callLlmForRecap(prompt, input.model, input.apiKey, input.headers, input.signal);
 	if (!json) return null;
 	return parseCheckpoint(json);
 }
@@ -403,35 +434,9 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 	}
 }
 
-function scheduleAutoRecap(pi: ExtensionAPI, ctx: ExtensionContext) {
-	if (idleTimer) clearTimeout(idleTimer);
-	if (!state.autoEnabled) return;
-	if (!ctx.hasUI) return;
-	const branch = ctx.sessionManager.getBranch() as SessionEntry[];
-	if (userTurnCount(branch) < MIN_USER_TURNS) return;
-
-	idleTimer = setTimeout(() => {
-		if (!ctx.isIdle()) {
-			scheduleAutoRecap(pi, ctx);
-			return;
-		}
-		if (state.lastCompletedTurnAt > 0 && Date.now() - state.lastCompletedTurnAt < IDLE_MS) {
-			scheduleAutoRecap(pi, ctx);
-			return;
-		}
-		void (async () => {
-			if (ctx.hasUI) ctx.ui.notify("Opening automatic Return Capsule recap...", "info");
-			const capsule = await renderRecap(pi, ctx, false);
-			if (capsule) await showCapsuleOverlay(capsule, ctx);
-		})().catch((error) => {
-			if (ctx.hasUI) ctx.ui.notify(`Auto recap failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-		});
-	}, IDLE_MS);
-}
-
 export default function (pi: ExtensionAPI) {
 	pi.registerFlag("recap-auto", {
-		description: "Automatically open a full Return Capsule recap after 45 seconds idle",
+		description: "Gate session_before_compact auto-checkpoint (does not trigger on idle)",
 		type: "boolean",
 		default: AUTO_ENABLED_BY_DEFAULT,
 	});
@@ -466,7 +471,6 @@ export default function (pi: ExtensionAPI) {
 		// so they still fall back to the CLI flag/default instead of silently pinning
 		// stale pre-fix values forever.
 		if (!state.autoConfiguredByUser) state.autoEnabled = Boolean(pi.getFlag("recap-auto"));
-		if (state.autoEnabled) scheduleAutoRecap(pi, ctx);
 	});
 
 	// Keep recap messages human-facing; do not feed them back to the model as memory.
@@ -474,20 +478,42 @@ export default function (pi: ExtensionAPI) {
 		messages: event.messages.filter((message: any) => !(message.role === "custom" && message.customType === CUSTOM_TYPE)),
 	}));
 
+	pi.on("session_before_compact", async (event, ctx) => {
+		if (!state.autoEnabled) return; // pi default compaction proceeds
+
+		const model = ctx.model;
+		if (!model) return;
+
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+		if (!auth.ok || !auth.apiKey) return;
+
+		const checkpoint = await generateCheckpointFromMessages(pi, {
+			messages: event.preparation.messagesToSummarize,
+			cwd: ctx.cwd,
+			signal: event.signal,
+			model,
+			apiKey: auth.apiKey,
+			headers: auth.headers,
+		});
+		if (!checkpoint) return; // pi default compaction proceeds
+
+		return {
+			compaction: {
+				summary: formatCheckpoint(checkpoint),
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+				details: { checkpoint },
+			},
+		};
+	});
+
 	pi.on("agent_start", () => {
 		state.lastRenderedWasRecap = false;
-		if (idleTimer) clearTimeout(idleTimer);
 	});
 
-	pi.on("agent_end", (_event, ctx) => {
+	pi.on("agent_end", () => {
 		state.lastCompletedTurnAt = Date.now();
 		state.lastRenderedWasRecap = false;
-		scheduleAutoRecap(pi, ctx);
-	});
-
-	pi.on("session_shutdown", () => {
-		if (idleTimer) clearTimeout(idleTimer);
-		idleTimer = undefined;
 	});
 
 	pi.registerCommand("recap", {
@@ -508,8 +534,6 @@ export default function (pi: ExtensionAPI) {
 			if (sub === "auto off" || sub === "off") {
 				state.autoEnabled = false;
 				state.autoConfiguredByUser = true;
-				if (idleTimer) clearTimeout(idleTimer);
-				idleTimer = undefined;
 				pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
 				if (ctx.hasUI) ctx.ui.notify("Auto recap disabled", "info");
 				return;
