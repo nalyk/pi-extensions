@@ -53,6 +53,7 @@ import type {
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { getSharedTrace } from "../_lib";
+import { startAnimationLoop } from "./animation";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -620,9 +621,8 @@ export default function (pi: ExtensionAPI) {
   let isWorking = false;
   let spinnerIdx = 0;
   let animFrame = 0;
-  let timeFrame = 0;
   let turnCount = 0;
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let stopTimer: (() => void) | undefined;
   let activeTui: TUI | undefined;
   let cachedBranch: string | undefined;
   let branchDirty = false;
@@ -632,12 +632,11 @@ export default function (pi: ExtensionAPI) {
   const contextPredictor = new ContextPredictor();
   const activityClassifier = new ActivityClassifier();
   const costProjector = new CostProjector();
-  let lastOutputTokens = 0;
   let lastContextTokens = 0;
 
-  // ── Stop all timers ──────────────────────────────────────────────────────
-  const stopTimer = () => {
-    if (timer) { clearInterval(timer); timer = undefined; }
+  // ── Stop the animation loop ──────────────────────────────────────────────
+  const cancelAnimation = () => {
+    if (stopTimer) { stopTimer(); stopTimer = undefined; }
   };
 
   // ── Git branch detection ─────────────────────────────────────────────────
@@ -884,7 +883,10 @@ export default function (pi: ExtensionAPI) {
       activeTui = tui;
       const unsub = footerData.onBranchChange(() => tui.requestRender());
       return {
-        dispose: unsub,
+        dispose() {
+          unsub();
+          cancelAnimation();
+        },
         invalidate() {},
         render(width: number): string[] {
           if (mode === "minimal") {
@@ -898,22 +900,15 @@ export default function (pi: ExtensionAPI) {
 
   // ── Animation loop ──────────────────────────────────────────────────────
   function startAnimation() {
-    stopTimer();
-    timer = setInterval(() => {
-      spinnerIdx++;
-      animFrame = (animFrame + 1) % (PALETTE_RGB.length * 3);
-      timeFrame++;
-
-      // ── Revolutionary: sample token velocity every 200ms ──────────────
-      const currentOutput = state?.lastRollup?.totalOutput ?? 0;
-      if (currentOutput !== lastOutputTokens) {
-        velocityTracker.snap(currentOutput);
-        lastOutputTokens = currentOutput;
-      }
-
-      // Re-render every frame for smooth animation
-      activeTui?.requestRender();
-    }, 100);
+    cancelAnimation();
+    stopTimer = startAnimationLoop({
+      intervalMs: 100,
+      onFrame: (frame) => {
+        spinnerIdx = frame.spinnerIdx;
+        animFrame = frame.paletteIdx;
+        activeTui?.requestRender();
+      },
+    });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -934,7 +929,6 @@ export default function (pi: ExtensionAPI) {
     spinnerIdx = 0;
     animFrame = 0;
     turnCount = 0;
-    lastOutputTokens = 0;
     lastContextTokens = sessionCtx.getContextUsage()?.tokens ?? 0;
 
     // Reset all trackers
@@ -1002,7 +996,7 @@ export default function (pi: ExtensionAPI) {
       disposeOracleState(state);
       state = undefined;
     }
-    stopTimer();
+    cancelAnimation();
     activeTui = undefined;
   });
 
@@ -1025,7 +1019,7 @@ export default function (pi: ExtensionAPI) {
           cmdCtx.ui.setStatus("oracle", cmdCtx.ui.theme.fg("accent", "⚡ Oracle Bar enabled"));
           cmdCtx.ui.notify("⚡ Oracle Bar: ENABLED", "info");
         } else {
-          stopTimer();
+          cancelAnimation();
           cmdCtx.ui.setFooter(undefined);
           cmdCtx.ui.setStatus("oracle", undefined);
           cmdCtx.ui.notify("Oracle Bar: disabled (default footer restored)", "info");
