@@ -316,12 +316,14 @@ function isLikelyPiProcess(pid: number): boolean {
   if (!isPidAlive(pid)) return false;
   if (process.platform === "linux") {
     try {
-      const cmdline = fs
-        .readFileSync(`/proc/${pid}/cmdline`, "utf8")
-        .replace(/\0+$/, "")
-        .replace(/\0/g, " ")
-        .toLowerCase();
-      return cmdline.includes("pi") || cmdline.includes("@earendil-works");
+      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      const args = cmdline.split("\0").filter(Boolean);
+      if (args.length === 0) return false;
+      const first = args[0];
+      const base = first.split("/").pop() ?? first;
+      if (base === "pi") return true;
+      if (base === "node" && args.some((a) => a.includes("/@earendil-works/pi-coding-agent/") || a.endsWith("/pi.js"))) return true;
+      return false;
     } catch {
       return false;
     }
