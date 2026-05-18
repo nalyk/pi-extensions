@@ -1818,9 +1818,20 @@ export default function (pi: ExtensionAPI) {
     ctxRef = ctx;
     reconstruct(ctx, pi);
   });
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", async (_event, ctx) => {
     ctxRef = ctx;
     reconstruct(ctx, pi);
+    syncActiveTools(pi);
+    if (state.goal?.status === "active") {
+      await pi.sendMessage(
+        {
+          customType: "goal-resume-after-compact",
+          content: continuationPrompt(state.goal),
+          display: false,
+        },
+        { triggerTurn: false, deliverAs: "nextTurn" },
+      );
+    }
   });
 
   pi.on("agent_start", () => void goalRuntimeApply(pi, { type: "TurnStarted" }));
