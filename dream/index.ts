@@ -980,18 +980,19 @@ async function runDream(
     startedAt: nowIso(),
     dryRun: options.dryRun,
   };
-  saveTask(settings.memoryDir, task);
-  invalidateEligibilityCache(ctx.cwd);
 
   const lock = acquireLock(settings.memoryDir, runId, settings.maxLockAgeMs);
   if (!lock.ok) {
     task.status = "failed";
     task.finishedAt = nowIso();
-    task.error = lock.reason;
-    task.summary = lock.reason;
+    task.error = "another pi process holds the dream lock";
+    task.summary = "another pi process holds the dream lock";
     saveTask(settings.memoryDir, task);
     throw new Error(lock.reason);
   }
+
+  saveTask(settings.memoryDir, task);
+  invalidateEligibilityCache(ctx.cwd);
 
   try {
     const memoryMd = fs.readFileSync(p.memoryFile, "utf8");
