@@ -209,6 +209,7 @@ type PersistedState = {
   activeStartedAt?: number;
   lastAutoHadProgress?: boolean;
   lastStopReason?: string;
+  writesSinceSnapshot?: number;
 };
 
 type RuntimeEvent =
@@ -361,6 +362,14 @@ function markMutated(pi: ExtensionAPI) {
   if (mutationsSinceSnapshot >= SNAPSHOT_THROTTLE) appendSnapshot(pi, true);
 }
 
+function maybeSnapshot(pi: ExtensionAPI, terminal = false): void {
+  state.writesSinceSnapshot = (state.writesSinceSnapshot ?? 0) + 1;
+  if (terminal || state.writesSinceSnapshot >= SNAPSHOT_THROTTLE) {
+    void appendSnapshot(pi, true);
+    state.writesSinceSnapshot = 0;
+  }
+}
+
 function syncActiveTools(pi: ExtensionAPI): void {
   const goalStatus = state.goal?.status as string | undefined;
   const mode: OrchestratorMode = !state.goal
@@ -459,7 +468,7 @@ function reconstruct(ctx: ExtensionContext, pi: ExtensionAPI) {
   }
 
   mutationsSinceSnapshot = 0;
-  if (markedLost) appendSnapshot(pi, true);
+  if (markedLost) maybeSnapshot(pi, true);
 }
 
 // =============================================================================
@@ -1232,7 +1241,7 @@ function startProcess(
     } catch {
       // best effort
     }
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // process_finished (error)
   });
 
   child.on("close", (code, sig) => {
@@ -1252,7 +1261,7 @@ function startProcess(
     } catch {
       // best effort
     }
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // process_finished (close)
   });
 
   if (input.timeoutMs !== undefined) {
@@ -1267,7 +1276,7 @@ function startProcess(
     }, timeout);
   }
 
-  appendSnapshot(pi, true);
+  maybeSnapshot(pi, true); // process spawn: significant one-shot state change
   currentTurnHadProgress = true;
   return proc;
 }
@@ -1302,7 +1311,7 @@ function stopProcess(
     p.status = "lost";
     p.finished_at = iso();
     p.last_seen_at = iso();
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // process_finished (lost)
     return p;
   }
   killTree(live.child, signal);
@@ -1313,7 +1322,7 @@ function stopProcess(
   p.status = "stopped";
   p.finished_at = iso();
   p.last_seen_at = iso();
-  appendSnapshot(pi, true);
+  maybeSnapshot(pi, true); // process_finished (stopped)
   return p;
 }
 
@@ -1445,7 +1454,7 @@ function createOrReplaceGoal(
   state.lastAssistantTotalTokens = ctxRef ? assistantTokenTotal(ctxRef) : 0;
   state.lastAccountedAt = now();
   syncActiveTools(pi);
-  appendSnapshot(pi, true);
+  maybeSnapshot(pi, true); // goal created (terminal lifecycle event)
   return g;
 }
 
@@ -1617,7 +1626,7 @@ async function maybeContinueIfIdle(pi: ExtensionAPI) {
       );
     }
     syncActiveTools(pi);
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // goal_updated_terminal (paused: max continuations)
     return;
   }
   const elapsed = Date.now() - goal.budget.startedAt;
@@ -1632,7 +1641,7 @@ async function maybeContinueIfIdle(pi: ExtensionAPI) {
       );
     }
     syncActiveTools(pi);
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // goal_updated_terminal (paused: wall-clock)
     return;
   }
   // T2-06: gate on real progress, not just any tool call.
@@ -1647,13 +1656,13 @@ async function maybeContinueIfIdle(pi: ExtensionAPI) {
       );
     }
     syncActiveTools(pi);
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // goal_updated_terminal (paused: no progress)
     return;
   }
 
   state.continuationCount++;
   nextTurnIsAuto = true;
-  appendSnapshot(pi, true);
+  maybeSnapshot(pi); // non-terminal: continuation increment
   pi.sendUserMessage(continuationPrompt(goal));
 }
 
@@ -1694,7 +1703,7 @@ async function goalRuntimeApply(pi: ExtensionAPI, event: RuntimeEvent) {
           continuationTimer = undefined;
         }
         currentTurnIsAuto = false;
-        appendSnapshot(pi, true);
+        maybeSnapshot(pi, true); // goal_updated_terminal (paused: user interrupt)
         break;
       }
       if (currentTurnIsAuto) {
@@ -1706,7 +1715,7 @@ async function goalRuntimeApply(pi: ExtensionAPI, event: RuntimeEvent) {
       }
       currentTurnIsAuto = false;
       currentTurnHadToolError = false;
-      appendSnapshot(pi, true);
+      maybeSnapshot(pi); // non-terminal: end of turn
       scheduleMaybeContinue(pi, 120);
       break;
     }
@@ -1725,7 +1734,7 @@ async function goalRuntimeApply(pi: ExtensionAPI, event: RuntimeEvent) {
         clearTimeout(continuationTimer);
         continuationTimer = undefined;
       }
-      appendSnapshot(pi, true);
+      maybeSnapshot(pi, true); // goal_updated_terminal (TaskAborted: paused)
       break;
     case "ExternalMutationStarting":
       mutationInProgress = true;
@@ -1733,12 +1742,12 @@ async function goalRuntimeApply(pi: ExtensionAPI, event: RuntimeEvent) {
       break;
     case "ExternalSet":
       mutationInProgress = false;
-      appendSnapshot(pi, true);
+      maybeSnapshot(pi, true); // goal set lifecycle (terminal one-shot)
       scheduleMaybeContinue(pi);
       break;
     case "ExternalClear":
       mutationInProgress = false;
-      appendSnapshot(pi, true);
+      maybeSnapshot(pi, true); // goal clear lifecycle (terminal one-shot)
       break;
     case "ThreadResumed":
       if (ctx) accountUsage(pi, ctx);
@@ -1857,7 +1866,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", () => {
-    appendSnapshot(pi, true);
+    maybeSnapshot(pi, true); // terminal: session ending
     if (continuationTimer) {
       clearTimeout(continuationTimer);
       continuationTimer = undefined;
@@ -1922,7 +1931,7 @@ export default function (pi: ExtensionAPI) {
           state.goal.stop_reason = "user pause";
           state.goal.updated_at = stamp();
           syncActiveTools(pi);
-          appendSnapshot(pi, true);
+          maybeSnapshot(pi, true); // goal_updated_terminal (paused by user)
           notify("Goal paused.");
           return;
         }
@@ -1990,7 +1999,7 @@ export default function (pi: ExtensionAPI) {
             }
             state.goal.updated_at = stamp();
             syncActiveTools(pi);
-            appendSnapshot(pi, true);
+            maybeSnapshot(pi, true); // goal_updated_terminal (budget changed)
             notify(
               `Goal budget updated: maxContinuations=${newBudget.maxContinuations}, `
               + `maxWallClockMs=${newBudget.maxWallClockMs}, maxCostUsd=${newBudget.maxCostUsd}.`,
@@ -2014,7 +2023,7 @@ export default function (pi: ExtensionAPI) {
           }
           state.goal.updated_at = stamp();
           syncActiveTools(pi);
-          appendSnapshot(pi, true);
+          maybeSnapshot(pi, true); // goal_updated_terminal (legacy token budget set)
           notify(`Goal token budget set to ${state.goal.token_budget}.`);
           scheduleMaybeContinue(pi);
           return;
@@ -2024,7 +2033,7 @@ export default function (pi: ExtensionAPI) {
           state.continuationCount = 0;
           state.lastAutoHadProgress = undefined;
           syncActiveTools(pi);
-          appendSnapshot(pi, true);
+          maybeSnapshot(pi, true); // goal_updated_terminal (cleared)
           notify("Goal cleared.");
           return;
         }
@@ -2089,7 +2098,7 @@ export default function (pi: ExtensionAPI) {
           goal.completion_proof = draft.payload.proof;
           goal.updated_at = stamp();
           syncActiveTools(pi);
-          appendSnapshot(pi, true);
+          maybeSnapshot(pi, true); // goal_updated_terminal (complete via accept-completion)
           if (ctx.hasUI) ctx.ui.notify(`Goal complete: ${goal.goal_id.slice(0, 8)}`, "info");
           notify(`Goal ${goal.goal_id} marked complete.`);
           return;
@@ -2576,7 +2585,7 @@ export default function (pi: ExtensionAPI) {
         return Number.isFinite(t) ? (cutoff - t) < minAgeMs : true;
       });
       if (state.store.processes.length !== before) {
-        appendSnapshot(pi, true);
+        maybeSnapshot(pi, true); // terminal: process records purged
       }
       return ok(
         `Cleaned ${before - state.store.processes.length} process records.`,
@@ -2751,7 +2760,7 @@ export default function (pi: ExtensionAPI) {
       goal.stop_reason = params.stop_reason?.trim() ?? params.status;
       goal.updated_at = stamp();
       syncActiveTools(pi);
-      appendSnapshot(pi, true);
+      maybeSnapshot(pi, true); // goal_updated_terminal (paused/abandoned)
       if (ctxRef?.hasUI) {
         ctxRef.ui.notify(`Goal ${params.status}: ${goal.goal_id.slice(0, 8)}`, "info");
       }
@@ -2790,7 +2799,7 @@ export default function (pi: ExtensionAPI) {
       goal.completion_proof = d.payload.proof;
       goal.updated_at = stamp();
       syncActiveTools(pi);
-      appendSnapshot(pi, true);
+      maybeSnapshot(pi, true); // goal_updated_terminal (ratify_goal_completion: complete)
       if (ctxRef?.hasUI) {
         ctxRef.ui.notify(`Goal complete: ${goal.goal_id.slice(0, 8)}`, "info");
       }
