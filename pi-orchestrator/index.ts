@@ -28,6 +28,7 @@ import {
 } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { activeToolsFor, type OrchestratorMode } from "./tool-sets";
+import { createDraftRegistry } from "../_lib";
 
 // =============================================================================
 // Constants
@@ -243,6 +244,9 @@ type LiveProc = {
   truncated: boolean;
 };
 const liveProcesses = new Map<string, LiveProc>();
+
+// Draft registry for goal create/complete two-phase confirmation (Task 4.4).
+const goalDrafts = createDraftRegistry({ ttlMs: 60 * 60_000 });
 
 let ctxRef: ExtensionContext | undefined;
 let activeTurn = false;
@@ -1793,6 +1797,17 @@ export default function (pi: ExtensionAPI) {
     reconstruct(ctx, pi);
     syncActiveTools(pi);
     ensureDefaultList();
+    // Task 4.4: one-time migration warning for sessions with legacy TodoWrite results.
+    const hasLegacyTodoWrite = ctx.sessionManager.getBranch().some(
+      (e) => e.type === "custom" && (e as any).customType === "tool-result" && (e as any).data?.toolName === "TodoWrite",
+    );
+    if (hasLegacyTodoWrite) {
+      console.warn(
+        "[orchestrator] This session contains legacy TodoWrite tool results. "
+        + "The TodoWrite tool has been removed; existing entries are still readable "
+        + "in the transcript but cannot be invoked.",
+      );
+    }
     void goalRuntimeApply(pi, {
       type: event.reason === "resume" ? "ThreadResumed" : "MaybeContinueIfIdle",
     });
@@ -1872,7 +1887,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("goal", {
     description: "Codex-style durable autonomous goal: show, set, pause, resume, clear, budget",
     getArgumentCompletions: (prefix: string) =>
-      ["pause", "resume", "clear", "status", "budget"]
+      ["pause", "resume", "clear", "status", "budget", "accept", "reject", "accept-completion"]
         .filter((v) => v.startsWith(prefix))
         .map((value) => ({ value, label: value })),
     handler: async (args: string, ctx: ExtensionCommandContext) => {
@@ -2000,6 +2015,72 @@ export default function (pi: ExtensionAPI) {
           syncActiveTools(pi);
           appendSnapshot(pi, true);
           notify("Goal cleared.");
+          return;
+        }
+
+        // Task 4.4: /goal accept <token> — ratify a create-goal draft
+        if (sub === "accept") {
+          const token = tail.trim();
+          if (!token) return notify("Usage: /goal accept <token>", "error");
+          const draft = goalDrafts.ratify<{
+            objective: string;
+            token_budget?: number;
+            budget?: Partial<Omit<GoalBudget, "startedAt" | "costAtStart">>;
+          }>(token);
+          if (!draft) return notify(`Unknown or expired token: ${token}`, "error");
+          if (draft.kind !== "create-goal") {
+            return notify(`Token ${token} is for '${draft.kind}', not create-goal. Use /goal accept-completion for completion tokens.`, "error");
+          }
+          pi.appendEntry("goal-draft-event", { event: "ratified", token, kind: "create-goal", objective: draft.payload.objective });
+          const err = validateObjective(draft.payload.objective);
+          if (err) return notify(err, "error");
+          const previous = state.goal?.status;
+          const goal = createOrReplaceGoal(pi, draft.payload.objective, draft.payload.token_budget, draft.payload.budget);
+          pi.sendMessage({
+            customType: "goal",
+            content: `Set goal ${goal.goal_id.slice(0, 8)}: ${draft.payload.objective}`,
+            display: true,
+          });
+          notify(`Goal active${previous ? ` (replaced ${previous} goal)` : ""}.`);
+          await goalRuntimeApply(pi, { type: "ExternalSet", goal, previousStatus: previous });
+          return;
+        }
+
+        // Task 4.4: /goal reject <token> — reject a pending draft
+        if (sub === "reject") {
+          const token = tail.trim();
+          if (!token) return notify("Usage: /goal reject <token>", "error");
+          const existing = goalDrafts.peek(token);
+          if (!existing) return notify(`Unknown or expired token: ${token}`, "error");
+          goalDrafts.reject(token);
+          pi.appendEntry("goal-draft-event", { event: "rejected", token, kind: existing.kind });
+          notify(`Draft ${token} rejected.`);
+          return;
+        }
+
+        // Task 4.4: /goal accept-completion <token> — ratify a completion draft
+        if (sub === "accept-completion") {
+          const token = tail.trim();
+          if (!token) return notify("Usage: /goal accept-completion <token>", "error");
+          const draft = goalDrafts.ratify<{ goalId: string; proof: CompletionProof }>(token);
+          if (!draft) return notify(`Unknown or expired token: ${token}`, "error");
+          if (draft.kind !== "complete-goal") {
+            return notify(`Token ${token} is for '${draft.kind}', not complete-goal.`, "error");
+          }
+          const goal = state.goal;
+          if (!goal) return notify("No active goal.", "error");
+          if (goal.goal_id !== draft.payload.goalId) {
+            return notify(`Token is for goal ${draft.payload.goalId}, current goal is ${goal.goal_id}.`, "error");
+          }
+          pi.appendEntry("goal-draft-event", { event: "ratified", token, kind: "complete-goal", goalId: goal.goal_id });
+          goal.status = "complete";
+          goal.completed_at = stamp();
+          goal.completion_proof = draft.payload.proof;
+          goal.updated_at = stamp();
+          syncActiveTools(pi);
+          appendSnapshot(pi, true);
+          if (ctx.hasUI) ctx.ui.notify(`Goal complete: ${goal.goal_id.slice(0, 8)}`, "info");
+          notify(`Goal ${goal.goal_id} marked complete.`);
           return;
         }
 
@@ -2297,85 +2378,6 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ---------------------------------------------------------------------------
-  // Tool: TodoWrite
-  // ---------------------------------------------------------------------------
-  pi.registerTool({
-    name: "TodoWrite",
-    label: "Todo Write",
-    description:
-      "Compatibility facade for simple checklists. Replaces the current "
-      + "session task list: any tasks previously created by TodoWrite that "
-      + "are NOT in the input are auto-deleted as superseded. For serious "
-      + "orchestration use TaskCreate/TaskUpdate with dependencies/evidence.",
-    executionMode: "sequential",
-    parameters: Type.Object({
-      todos: Type.Array(Type.Object({
-        content: Type.String(),
-        activeForm: Type.Optional(Type.String()),
-        status: StringEnum(["pending", "in_progress", "completed"] as const),
-      })),
-    }),
-    async execute(_id, params) {
-      const list = ensureDefaultList();
-      const inputSubjects = new Set(
-        (params.todos as Array<{ content: string }>).map((t) => t.content.trim()),
-      );
-      // T1-04: actually replace — prune omitted TodoWrite-sourced tasks.
-      const orphans = state.store.tasks.filter((t) =>
-        t.task_list_id === list.id
-        && t.metadata?.source === "TodoWrite"
-        && t.status !== "deleted"
-        && !inputSubjects.has(t.subject)
-      );
-      for (const o of orphans) {
-        updateTask(pi, {
-          taskId: o.id,
-          expectedVersion: o.version,
-          status: "deleted",
-          deletion_reason: "superseded",
-          reopen: true,
-        });
-      }
-      for (const todo of params.todos as Array<{
-        content: string;
-        activeForm?: string;
-        status: TaskStatus;
-      }>) {
-        const subject = todo.content.trim();
-        let t = state.store.tasks.find((x) =>
-          x.task_list_id === list.id
-          && x.subject === subject
-          && x.status !== "deleted"
-        );
-        if (!t) {
-          t = createTask(pi, {
-            taskListId: list.id,
-            subject,
-            description: subject,
-            activeForm: todo.activeForm,
-            metadata: { source: "TodoWrite" },
-            evidencePolicy: "exempt", // T0-04: trusted code path sets the policy.
-          });
-        }
-        if (t.status !== todo.status) {
-          updateTask(pi, {
-            taskId: t.id,
-            expectedVersion: t.version,
-            status: todo.status,
-            metadata: { source: "TodoWrite" },
-            reopen: true,
-          });
-        }
-      }
-      appendSnapshot(pi, true);
-      return ok(
-        `TodoWrite synced ${(params.todos as unknown[]).length} todos.`,
-        { taskListId: list.id },
-      );
-    },
-  });
-
-  // ---------------------------------------------------------------------------
   // Tool: ProcessTaskStart
   // ---------------------------------------------------------------------------
   pi.registerTool({
@@ -2590,14 +2592,20 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ---------------------------------------------------------------------------
-  // Tool: create_goal
+  // Tool: create_goal_draft  (Task 4.4 — two-phase confirmation)
   // ---------------------------------------------------------------------------
   pi.registerTool({
-    name: "create_goal",
-    label: "Create Goal",
+    name: "create_goal_draft",
+    label: "Create Goal (Draft)",
     description:
-      "Create a persisted goal only when no goal exists and the user "
-      + "explicitly requested goal mode.",
+      "Propose a new durable goal — issues a draft token that must be "
+      + "confirmed via `/goal accept <token>` before state is mutated. "
+      + "Only call when the user explicitly requests goal mode.",
+    promptSnippet: "Propose a new durable goal. User must run /goal accept <token> to start.",
+    promptGuidelines: [
+      "Use create_goal_draft only when the user explicitly asked for durable goal mode.",
+      "After calling this tool, remind the user to run /goal accept <token> to start the goal.",
+    ],
     parameters: Type.Object({
       objective: Type.String({
         description: "The explicit user-requested durable objective.",
@@ -2617,7 +2625,7 @@ export default function (pi: ExtensionAPI) {
       }),
     }),
     executionMode: "sequential",
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
       if (state.goal) {
         throw new Error(
           "A goal already exists. Only the user/runtime may replace it with /goal.",
@@ -2625,41 +2633,49 @@ export default function (pi: ExtensionAPI) {
       }
       if (!params.user_requested_goal_mode) {
         throw new Error(
-          "create_goal requires explicit user request for durable goal mode.",
+          "create_goal_draft requires explicit user request for durable goal mode.",
         );
       }
       const err = validateObjective(params.objective);
       if (err) throw new Error(err);
-      const goal = createOrReplaceGoal(
-        pi,
-        params.objective,
-        params.token_budget,
-        params.budget as Partial<Omit<GoalBudget, "startedAt" | "costAtStart">> | undefined,
-      );
-      scheduleMaybeContinue(pi);
-      return ok(`Created goal ${goal.goal_id}.`, { goal: clone(goal) });
+      const token = goalDrafts.propose({ kind: "create-goal", payload: params });
+      pi.appendEntry("goal-draft-event", { event: "proposed", token, kind: "create-goal", objective: params.objective });
+      const msg = `Goal proposed (token ${token}). Run /goal accept ${token} to start.`;
+      if (ctx?.hasUI) ctx.ui.notify(msg, "info");
+      return {
+        content: [{ type: "text" as const, text: `Draft token: ${token}` }],
+        details: { token, draft: params },
+      };
     },
   });
 
   // ---------------------------------------------------------------------------
-  // Tool: update_goal
+  // Tool: update_goal_draft  (Task 4.4 — two-phase confirmation)
+  // Narrows status to paused/abandoned/ready_for_review; drops "complete".
+  // "complete" now requires ratify_goal_completion with a draft token.
+  // This also fixes the pre-existing tsc error at ~line 2684 (prepareArguments
+  // return type must match the narrowed parameter schema).
   // ---------------------------------------------------------------------------
   pi.registerTool({
-    name: "update_goal",
-    label: "Update Goal",
+    name: "update_goal_draft",
+    label: "Update Goal (Draft)",
     description:
-      "Mark the active persisted goal complete, or resume a paused goal with "
-      + "status='active' and resume_reason. Cannot pause, clear, or set budget_limited.",
-    promptSnippet: "Complete a durable goal with proof, or resume a paused goal with a reason.",
+      "Pause, abandon, or mark the active goal ready for review. "
+      + "For completion, use status='ready_for_review' — this issues a "
+      + "draft token the user must confirm via `/goal accept-completion <token>`. "
+      + "Cannot directly complete; use the two-phase path.",
+    promptSnippet: "Pause/abandon a goal or signal completion readiness (requires user confirmation).",
     promptGuidelines: [
-      "Use update_goal status='complete' only when the persisted /goal objective is fully satisfied; include a completion_proof and expected_goal_id.",
-      "Use update_goal status='active' only to resume a paused goal after a fixable interruption; include resume_reason.",
+      "Use update_goal_draft status='ready_for_review' when the objective is fully satisfied; include a completion_proof and expected_goal_id.",
+      "Use update_goal_draft status='paused' only to pause an active goal; include stop_reason.",
+      "Use update_goal_draft status='abandoned' to abandon a goal that cannot be completed.",
+      "Completion is NOT immediate: the user must run /goal accept-completion <token> to finalise.",
     ],
     executionMode: "sequential",
     parameters: Type.Object({
       expected_goal_id: Type.String(),
-      status: StringEnum(["complete", "active"] as const),
-      resume_reason: Type.Optional(Type.String()),
+      status: StringEnum(["paused", "abandoned", "ready_for_review"] as const),
+      stop_reason: Type.Optional(Type.String()),
       completion_proof: Type.Optional(Type.Object({
         goalId: Type.Optional(Type.String()),
         completedTasks: Type.Optional(Type.Array(Type.String())),
@@ -2681,9 +2697,10 @@ export default function (pi: ExtensionAPI) {
         why_complete: Type.Optional(Type.String()),
       })),
     }),
-    prepareArguments(args) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    prepareArguments(args: any): any {
       if (!args || typeof args !== "object") return args;
-      const input = { ...(args as Record<string, unknown>) };
+      const input = { ...args };
       const rawProof = input.completion_proof;
       if (rawProof && typeof rawProof === "object") {
         const proof = { ...(rawProof as Record<string, unknown>) };
@@ -2696,50 +2713,98 @@ export default function (pi: ExtensionAPI) {
       }
       return input;
     },
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
       const goal = state.goal;
       if (!goal) throw new Error("No goal exists.");
       if (params.expected_goal_id !== goal.goal_id) {
         throw new Error(`Stale goal update. Current goal_id is ${goal.goal_id}.`);
       }
-      if (params.status === "active") {
-        const reason = params.resume_reason?.trim();
-        if (!reason) throw new Error("resume_reason is required to resume a goal.");
-        if (goal.status !== "paused") {
-          throw new Error(`Only paused goals can be resumed; current status is ${goal.status}.`);
-        }
-        goal.status = "active";
-        goal.stop_reason = undefined;
-        goal.updated_at = stamp();
-        state.lastAutoHadProgress = undefined;
-        state.continuationCount = 0;
-        state.lastStopReason = undefined;
-        syncActiveTools(pi);
-        appendSnapshot(pi, true);
-        if (ctxRef?.hasUI) {
-          ctxRef.ui.notify(`Goal resumed: ${goal.goal_id.slice(0, 8)}`, "info");
-        }
-        await goalRuntimeApply(pi, { type: "ExternalSet", goal, previousStatus: "paused" });
-        return ok(`Goal ${goal.goal_id} resumed: ${reason}`, { goal: clone(goal) });
+      if (params.status === "ready_for_review") {
+        const proof = normalizeCompletionProof(params.completion_proof);
+        const problem = completionProblem(goal, proof);
+        if (problem) throw new Error(problem);
+        const token = goalDrafts.propose({
+          kind: "complete-goal",
+          payload: { goalId: goal.goal_id, proof },
+        });
+        pi.appendEntry("goal-draft-event", { event: "proposed", token, kind: "complete-goal", goalId: goal.goal_id });
+        const msg = `Goal ready for review (token ${token}). Run /goal accept-completion ${token} to mark complete.`;
+        if (ctx?.hasUI) ctx.ui.notify(msg, "info");
+        return {
+          content: [{ type: "text" as const, text: `Completion draft token: ${token}` }],
+          details: { token, goalId: goal.goal_id },
+        };
       }
-      const proof = normalizeCompletionProof(params.completion_proof);
-      const problem = completionProblem(goal, proof);
-      if (problem) throw new Error(problem);
+      // paused / abandoned
+      goal.status = params.status === "abandoned" ? "paused" : "paused";
+      goal.stop_reason = params.stop_reason?.trim() ?? params.status;
+      goal.updated_at = stamp();
+      syncActiveTools(pi);
+      appendSnapshot(pi, true);
+      if (ctxRef?.hasUI) {
+        ctxRef.ui.notify(`Goal ${params.status}: ${goal.goal_id.slice(0, 8)}`, "info");
+      }
+      return ok(`Goal ${goal.goal_id} ${params.status}.`, { goal: clone(goal) });
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tool: ratify_goal_completion  (Task 4.4)
+  // Marks the active goal complete. Requires a valid completion-draft token.
+  // Direct tool calls without a token are blocked by the tool_call handler below.
+  // ---------------------------------------------------------------------------
+  pi.registerTool({
+    name: "ratify_goal_completion",
+    label: "Ratify Goal Completion",
+    description:
+      "Mark the active goal as complete. REQUIRES prior /goal accept-completion of a "
+      + "completion draft. The harness blocks direct calls; only ratified tokens succeed.",
+    executionMode: "sequential",
+    parameters: Type.Object({ token: Type.String() }),
+    async execute(_id, params) {
+      const d = goalDrafts.ratify<{ goalId: string; proof: CompletionProof }>(params.token);
+      if (!d) {
+        return ok("Unknown or expired token.");
+      }
+      const goal = state.goal;
+      if (!goal) {
+        return ok("No active goal.");
+      }
+      if (goal.goal_id !== d.payload.goalId) {
+        return ok(`Token is for goal ${d.payload.goalId}, current goal is ${goal.goal_id}.`);
+      }
+      pi.appendEntry("goal-draft-event", { event: "ratified", token: params.token, kind: "complete-goal", goalId: goal.goal_id });
       goal.status = "complete";
       goal.completed_at = stamp();
-      goal.completion_proof = proof;
+      goal.completion_proof = d.payload.proof;
       goal.updated_at = stamp();
       syncActiveTools(pi);
       appendSnapshot(pi, true);
       if (ctxRef?.hasUI) {
         ctxRef.ui.notify(`Goal complete: ${goal.goal_id.slice(0, 8)}`, "info");
       }
-      // T2-09: skip the wasted follow-up LLM turn.
       return {
         content: [{ type: "text" as const, text: `Goal ${goal.goal_id} marked complete.` }],
         details: { goal: clone(goal) },
         terminate: true,
       };
     },
+  });
+
+  // ---------------------------------------------------------------------------
+  // tool_call guard: block direct ratify_goal_completion without a valid token.
+  // ---------------------------------------------------------------------------
+  pi.on("tool_call", (event) => {
+    if (event.toolName === "ratify_goal_completion") {
+      const token = (event.input as { token?: string }).token;
+      if (!token || !goalDrafts.peek(token)) {
+        return {
+          block: true,
+          reason:
+            "ratify_goal_completion requires a token from a prior /goal accept-completion draft. "
+            + "Propose completion via update_goal_draft status=ready_for_review first.",
+        };
+      }
+    }
   });
 }

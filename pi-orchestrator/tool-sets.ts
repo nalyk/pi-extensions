@@ -22,7 +22,6 @@ const GOAL_ACTIVE_ADDITIONAL = [
   "ProcessTaskOutput",
   "update_goal_draft",
   "ratify_goal_completion",
-  "TodoWrite",
 ];
 
 export function activeToolsFor(mode: OrchestratorMode): string[] {
