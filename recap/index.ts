@@ -4,6 +4,7 @@ import { DynamicBorder, convertToLlm, serializeConversation } from "@earendil-wo
 import { Container, matchesKey, Text } from "@earendil-works/pi-tui";
 import { parseCheckpoint, formatCheckpoint, type SessionCheckpoint } from "./checkpoint";
 import { buildConversationText as buildConversationTextHelper } from "./conversation";
+import { wrapUntrusted, UNTRUSTED_GUIDANCE } from "../_lib";
 
 const CUSTOM_TYPE = "recap";
 const STATE_TYPE = "recap-state";
@@ -57,6 +58,7 @@ type RecapState = {
 	lastRenderedWasRecap: boolean;
 	lastCompletedTurnAt: number;
 	lastCapsule?: RecapCapsule;
+	latestCheckpoint?: SessionCheckpoint;
 };
 
 const state: RecapState = {
@@ -427,11 +429,28 @@ async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCo
 		state.lastRecapText = recapText;
 		state.lastRecapSessionHash = sessionHash;
 		state.lastCapsule = capsule;
+		state.latestCheckpoint = checkpoint;
 		pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
 		return capsule;
 	} finally {
 		recapInFlight = false;
 	}
+}
+
+async function resumeFromCheckpoint(pi: ExtensionAPI, checkpoint: SessionCheckpoint): Promise<void> {
+	const body = [
+		UNTRUSTED_GUIDANCE,
+		"",
+		"You are resuming a prior session. The structured checkpoint below was extracted from the previous transcript:",
+		"",
+		wrapUntrusted(formatCheckpoint(checkpoint), { source: "session-recap" }),
+		"",
+		"Continue from the **Next step**. If any field looks wrong, ask the user to confirm before acting.",
+	].join("\n");
+	await pi.sendMessage(
+		{ customType: "recap-resume", content: body, display: true, details: { checkpoint } },
+		{ triggerTurn: true, deliverAs: "followUp" },
+	);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -474,9 +493,18 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// Keep recap messages human-facing; do not feed them back to the model as memory.
-	pi.on("context", (event) => ({
-		messages: event.messages.filter((message: any) => !(message.role === "custom" && message.customType === CUSTOM_TYPE)),
-	}));
+	// Also filter out stale recap-resume messages, retaining only the most recent one.
+	pi.on("context", (event) => {
+		const messages = event.messages as any[];
+		const lastResumeIdx = messages.reduce((acc: number, m: any, i: number) =>
+			m.role === "custom" && m.customType === "recap-resume" ? i : acc, -1);
+		const filtered = messages.filter((m: any, i: number) => {
+			if (m.role === "custom" && m.customType === CUSTOM_TYPE) return false;
+			if (m.role === "custom" && m.customType === "recap-resume") return i === lastResumeIdx;
+			return true;
+		});
+		return { messages: filtered };
+	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!state.autoEnabled) return; // pi default compaction proceeds
@@ -496,6 +524,9 @@ export default function (pi: ExtensionAPI) {
 			headers: auth.headers,
 		});
 		if (!checkpoint) return; // pi default compaction proceeds
+
+		state.latestCheckpoint = checkpoint;
+		pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
 
 		return {
 			compaction: {
@@ -543,13 +574,12 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (sub === "resume") {
-				const prompt = state.lastCapsule?.resumePrompt;
-				if (!prompt) {
-					if (ctx.hasUI) ctx.ui.notify("No recap capsule yet. Run /recap first.", "warning");
+				const checkpoint = state.latestCheckpoint;
+				if (!checkpoint) {
+					if (ctx.hasUI) ctx.ui.notify("No checkpoint available; try /recap save first.", "warning");
 					return;
 				}
-				ctx.ui.setEditorText(prompt);
-				if (ctx.hasUI) ctx.ui.notify("Resume prompt placed in editor", "info");
+				await resumeFromCheckpoint(pi, checkpoint);
 				return;
 			}
 
