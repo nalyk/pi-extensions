@@ -1,0 +1,19 @@
+node_modules/
+package-lock.json
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# pi runtime artefacts (in case you `pi install ./` from inside the repo)
+.pi/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# local dev
+docs/

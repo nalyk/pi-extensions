@@ -1,0 +1,476 @@
+import { complete } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DynamicBorder } from "@earendil-works/pi-coding-agent";
+import { Container, matchesKey, Text } from "@earendil-works/pi-tui";
+
+const CUSTOM_TYPE = "recap";
+const STATE_TYPE = "recap-state";
+const IDLE_MS = 45 * 1000;
+const MIN_USER_TURNS = 3;
+const AUTO_ENABLED_BY_DEFAULT = true;
+const MAX_CONVERSATION_CHARS = 60_000;
+
+const STATUS = ["moving", "blocked", "waiting", "done", "risky"] as const;
+type CapsuleStatus = (typeof STATUS)[number];
+
+type ContentBlock = {
+	type?: string;
+	text?: string;
+	thinking?: string;
+	name?: string;
+	arguments?: Record<string, unknown>;
+};
+
+type SessionEntry = {
+	type: string;
+	id?: string;
+	message?: {
+		role?: string;
+		content?: unknown;
+		customType?: string;
+		toolName?: string;
+		isError?: boolean;
+	};
+	customType?: string;
+	content?: unknown;
+	data?: unknown;
+};
+
+type RecapCapsule = {
+	title: string;
+	oneLine: string;
+	status: CapsuleStatus;
+	lastAction: string;
+	nextAction: string;
+	resumePrompt: string;
+	filesTouched: string[];
+	toolsUsed: string[];
+	blockers: string[];
+	confidence: number;
+};
+
+type RecapState = {
+	autoEnabled: boolean;
+	autoConfiguredByUser?: boolean;
+	lastRecapText: string;
+	lastRecapSessionHash: string;
+	lastRenderedWasRecap: boolean;
+	lastCompletedTurnAt: number;
+	lastCapsule?: RecapCapsule;
+};
+
+const state: RecapState = {
+	autoEnabled: AUTO_ENABLED_BY_DEFAULT,
+	lastRecapText: "",
+	lastRecapSessionHash: "",
+	lastRenderedWasRecap: false,
+	lastCompletedTurnAt: 0,
+};
+
+let recapInFlight = false;
+let idleTimer: NodeJS.Timeout | undefined;
+
+const oneLine = (text: string): string =>
+	text
+		.replace(/^\s*※\s*recap:\s*/i, "")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 500);
+
+const clamp = (text: unknown, fallback: string, max = 220): string => {
+	const value = typeof text === "string" ? oneLine(text) : "";
+	return (value || fallback).slice(0, max);
+};
+
+const stringArray = (value: unknown, maxItems = 5): string[] =>
+	Array.isArray(value)
+		? value
+				.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+				.map((item) => oneLine(item).slice(0, 120))
+				.slice(0, maxItems)
+		: [];
+
+const normalizeCapsule = (raw: Partial<RecapCapsule>, fallbackText: string): RecapCapsule => {
+	const status = STATUS.includes(raw.status as CapsuleStatus) ? (raw.status as CapsuleStatus) : "moving";
+	const one = clamp(raw.oneLine, fallbackText, 260);
+	const next = clamp(raw.nextAction, "Continue from the current session state.", 220);
+	return {
+		title: clamp(raw.title, "Return Capsule", 80),
+		oneLine: one,
+		status,
+		lastAction: clamp(raw.lastAction, "Recent session progress was summarized.", 220),
+		nextAction: next,
+		resumePrompt: clamp(raw.resumePrompt, `Continue from the recap: ${next}`, 300),
+		filesTouched: stringArray(raw.filesTouched, 6),
+		toolsUsed: stringArray(raw.toolsUsed, 8),
+		blockers: stringArray(raw.blockers, 4),
+		confidence: typeof raw.confidence === "number" && Number.isFinite(raw.confidence)
+			? Math.max(0, Math.min(1, raw.confidence))
+			: 0.75,
+	};
+};
+
+const textParts = (content: unknown): string[] => {
+	if (typeof content === "string") return [content];
+	if (!Array.isArray(content)) return [];
+	const out: string[] = [];
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const block = part as ContentBlock;
+		if (block.type === "text" && typeof block.text === "string") out.push(block.text);
+	}
+	return out;
+};
+
+const toolCallLines = (content: unknown): string[] => {
+	if (!Array.isArray(content)) return [];
+	const out: string[] = [];
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const block = part as ContentBlock;
+		if (block.type !== "toolCall" || typeof block.name !== "string") continue;
+		out.push(`Assistant called tool ${block.name}(${JSON.stringify(block.arguments ?? {})})`);
+	}
+	return out;
+};
+
+const isRecapEntry = (entry: SessionEntry): boolean =>
+	(entry.type === "message" && entry.message?.role === "custom" && entry.message.customType === CUSTOM_TYPE)
+	|| (entry.type === "custom_message" && entry.customType === CUSTOM_TYPE)
+	|| (entry.type === "custom" && entry.customType === STATE_TYPE);
+
+const buildConversationText = (entries: SessionEntry[]): string => {
+	const sections: string[] = [];
+
+	for (const entry of entries) {
+		if (isRecapEntry(entry)) continue;
+		if (entry.type !== "message" || !entry.message?.role) continue;
+
+		const role = entry.message.role;
+		const lines: string[] = [];
+
+		if (role === "user" || role === "assistant") {
+			const text = textParts(entry.message.content).join("\n").trim();
+			if (text) lines.push(`${role === "user" ? "User" : "Assistant"}: ${text}`);
+			if (role === "assistant") lines.push(...toolCallLines(entry.message.content));
+		} else if (role === "toolResult") {
+			const text = textParts(entry.message.content).join("\n").trim();
+			const status = entry.message.isError ? "failed" : "succeeded";
+			if (text) lines.push(`Tool ${entry.message.toolName ?? "result"} ${status}: ${text.slice(0, 2000)}`);
+		}
+
+		if (lines.length > 0) sections.push(lines.join("\n"));
+	}
+
+	const joined = sections.join("\n\n");
+	return joined.length > MAX_CONVERSATION_CHARS ? joined.slice(-MAX_CONVERSATION_CHARS) : joined;
+};
+
+const userTurnCount = (entries: SessionEntry[]): number =>
+	entries.filter((e) => e.type === "message" && e.message?.role === "user").length;
+
+const hashSessionState = (entries: SessionEntry[]): string => {
+	const relevant = entries
+		.filter((e) => !isRecapEntry(e))
+		.map((e) => `${e.type}:${e.id ?? ""}:${e.message?.role ?? ""}:${JSON.stringify(e.message?.content ?? e.content ?? e.data ?? "")}`)
+		.join("\n");
+	let hash = 5381;
+	for (let i = 0; i < relevant.length; i++) hash = ((hash << 5) + hash) ^ relevant.charCodeAt(i);
+	return (hash >>> 0).toString(16);
+};
+
+const buildRecapPrompt = (conversationText: string): string =>
+	[
+		"The user is returning to an interactive coding-agent session.",
+		"Create a Return Capsule: a compact re-entry artifact focused only on helping the user resume work instantly.",
+		"Return ONLY valid JSON with this exact shape:",
+		'{"title":"short title","oneLine":"under 40 words","status":"moving|blocked|waiting|done|risky","lastAction":"what just happened","nextAction":"best next useful action","resumePrompt":"a prompt the user can send to continue","filesTouched":["paths"],"toolsUsed":["tool names"],"blockers":["blockers or risks"],"confidence":0.0}',
+		"Rules: no markdown, no commentary outside JSON, no invented files, keep every string short, prioritize next action over history.",
+		"",
+		"<session>",
+		conversationText,
+		"</session>",
+	].join("\n");
+
+const extractJsonObject = (text: string): string | null => {
+	const stripped = text.replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
+	const start = stripped.indexOf("{");
+	const end = stripped.lastIndexOf("}");
+	if (start === -1 || end === -1 || end <= start) return null;
+	return stripped.slice(start, end + 1);
+};
+
+async function generateRecap(ctx: ExtensionContext | ExtensionCommandContext): Promise<RecapCapsule | null> {
+	const branch = ctx.sessionManager.getBranch() as SessionEntry[];
+	const conversationText = buildConversationText(branch);
+	if (!conversationText.trim()) return null;
+
+	const model = ctx.model;
+	if (!model) {
+		if (ctx.hasUI) ctx.ui.notify("No active model is selected for /recap", "warning");
+		return null;
+	}
+
+	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+	if (!auth.ok) {
+		if (ctx.hasUI) ctx.ui.notify(auth.error, "warning");
+		return null;
+	}
+	if (!auth.apiKey) {
+		if (ctx.hasUI) ctx.ui.notify(`No API key for ${model.provider}/${model.id}`, "warning");
+		return null;
+	}
+
+	const response = await complete(
+		model,
+		{
+			messages: [
+				{
+					role: "user" as const,
+					content: [{ type: "text" as const, text: buildRecapPrompt(conversationText) }],
+					timestamp: Date.now(),
+				},
+			],
+		},
+		{ apiKey: auth.apiKey, headers: auth.headers, reasoningEffort: "low" },
+	);
+
+	const text = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map((c) => c.text)
+		.join(" ");
+
+	try {
+		const json = extractJsonObject(text);
+		if (json) return normalizeCapsule(JSON.parse(json) as Partial<RecapCapsule>, oneLine(text));
+	} catch {
+		// Fall through to lossy fallback. Recap must never fail just because JSON did.
+	}
+
+	const fallback = oneLine(text);
+	return normalizeCapsule({ oneLine: fallback, lastAction: fallback, nextAction: "Continue from the current session state." }, fallback);
+}
+
+function statusGlyph(status: CapsuleStatus): string {
+	switch (status) {
+		case "blocked": return "◆";
+		case "waiting": return "◌";
+		case "done": return "✓";
+		case "risky": return "▲";
+		case "moving": return "●";
+	}
+}
+
+function statusColor(status: CapsuleStatus): "success" | "error" | "warning" | "accent" | "muted" {
+	switch (status) {
+		case "blocked": return "error";
+		case "waiting": return "muted";
+		case "done": return "success";
+		case "risky": return "warning";
+		case "moving": return "accent";
+	}
+}
+
+async function showCapsuleOverlay(capsule: RecapCapsule, ctx: ExtensionContext | ExtensionCommandContext) {
+	if (!ctx.hasUI) return;
+	await ctx.ui.custom((_tui, theme, _kb, done) => {
+		const color = statusColor(capsule.status);
+		const confidence = `${Math.round(capsule.confidence * 100)}% confidence`;
+		const files = capsule.filesTouched.length ? capsule.filesTouched.join("  ") : "none detected";
+		const blockers = capsule.blockers.length ? capsule.blockers.join("  ·  ") : "none detected";
+		const tools = capsule.toolsUsed.length ? capsule.toolsUsed.join("  ") : "none recorded";
+
+		const container = new Container();
+		container.addChild(new DynamicBorder((s: string) => theme.fg(color, s)));
+		container.addChild(new Text(`${theme.fg(color, statusGlyph(capsule.status))} ${theme.bold(theme.fg("accent", capsule.title))}`, 1, 0));
+		container.addChild(new Text(theme.fg("text", capsule.oneLine), 1, 1));
+		container.addChild(new Text(`${theme.fg("dim", "STATUS ")} ${theme.fg(color, `${statusGlyph(capsule.status)} ${capsule.status}`)}   ${theme.fg("dim", confidence)}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("dim", "LAST   ")} ${capsule.lastAction}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("dim", "NEXT   ")} ${theme.fg("accent", capsule.nextAction)}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("dim", "FILES  ")} ${theme.fg("muted", files)}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("dim", "TOOLS  ")} ${theme.fg("muted", tools)}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("dim", "RISKS  ")} ${theme.fg(capsule.blockers.length ? "warning" : "muted", blockers)}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("dim", "PROMPT ")} ${theme.fg("success", capsule.resumePrompt)}`, 1, 1));
+		container.addChild(new Text(theme.fg("dim", "Enter/Esc close · run /recap resume to place PROMPT in editor"), 1, 0));
+		container.addChild(new DynamicBorder((s: string) => theme.fg(color, s)));
+
+		return {
+			render: (width: number) => container.render(Math.min(width, 110)),
+			invalidate: () => container.invalidate(),
+			handleInput: (data: string) => {
+				if (matchesKey(data, "enter") || matchesKey(data, "escape")) done(undefined);
+			},
+		};
+	}, { overlay: true, overlayOptions: { width: "90%", maxHeight: "80%", anchor: "center" } });
+}
+
+async function renderRecap(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCommandContext, manual: boolean): Promise<RecapCapsule | null> {
+	if (recapInFlight) return null;
+	recapInFlight = true;
+	try {
+		const branch = ctx.sessionManager.getBranch() as SessionEntry[];
+		const sessionHash = hashSessionState(branch);
+		const capsule = await generateRecap(ctx);
+		if (!capsule) return null;
+		const recapText = capsule.oneLine;
+
+		if (!manual) {
+			if (state.lastRenderedWasRecap) return capsule;
+			if (state.lastRecapText === recapText) return capsule;
+			if (state.lastRecapSessionHash === sessionHash) return capsule;
+		}
+
+		pi.sendMessage({
+			customType: CUSTOM_TYPE,
+			content: recapText,
+			display: true,
+			details: { subtype: "post_turn_summary", manual, sessionHash, capsule },
+		});
+
+		state.lastRenderedWasRecap = true;
+		state.lastRecapText = recapText;
+		state.lastRecapSessionHash = sessionHash;
+		state.lastCapsule = capsule;
+		pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+		return capsule;
+	} finally {
+		recapInFlight = false;
+	}
+}
+
+function scheduleAutoRecap(pi: ExtensionAPI, ctx: ExtensionContext) {
+	if (idleTimer) clearTimeout(idleTimer);
+	if (!state.autoEnabled) return;
+	if (!ctx.hasUI) return;
+	const branch = ctx.sessionManager.getBranch() as SessionEntry[];
+	if (userTurnCount(branch) < MIN_USER_TURNS) return;
+
+	idleTimer = setTimeout(() => {
+		if (!ctx.isIdle()) {
+			scheduleAutoRecap(pi, ctx);
+			return;
+		}
+		if (state.lastCompletedTurnAt > 0 && Date.now() - state.lastCompletedTurnAt < IDLE_MS) {
+			scheduleAutoRecap(pi, ctx);
+			return;
+		}
+		void (async () => {
+			if (ctx.hasUI) ctx.ui.notify("Opening automatic Return Capsule recap...", "info");
+			const capsule = await renderRecap(pi, ctx, false);
+			if (capsule) await showCapsuleOverlay(capsule, ctx);
+		})().catch((error) => {
+			if (ctx.hasUI) ctx.ui.notify(`Auto recap failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		});
+	}, IDLE_MS);
+}
+
+export default function (pi: ExtensionAPI) {
+	pi.registerFlag("recap-auto", {
+		description: "Automatically open a full Return Capsule recap after 45 seconds idle",
+		type: "boolean",
+		default: AUTO_ENABLED_BY_DEFAULT,
+	});
+
+	pi.registerMessageRenderer(CUSTOM_TYPE, (message, { expanded }, theme) => {
+		const details = message.details as { capsule?: RecapCapsule } | undefined;
+		const capsule = details?.capsule;
+		const content = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+		const status = capsule?.status ?? "moving";
+		const color = statusColor(status);
+		let text = `${theme.fg("dim", "※ recap: ")}${theme.fg(color, statusGlyph(status))} ${theme.fg("muted", oneLine(content))}`;
+
+		if (expanded && capsule) {
+			text += `\n${theme.fg("dim", "   next: ")}${theme.fg("accent", capsule.nextAction)}`;
+			text += `\n${theme.fg("dim", "   resume: ")}${theme.fg("success", capsule.resumePrompt)}`;
+			if (capsule.blockers.length) text += `\n${theme.fg("dim", "   risks: ")}${theme.fg("warning", capsule.blockers.join(" · "))}`;
+		}
+
+		return new Text(text, 0, 0);
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		for (const entry of ctx.sessionManager.getEntries() as SessionEntry[]) {
+			if (entry.type === "custom" && entry.customType === STATE_TYPE && entry.data && typeof entry.data === "object") {
+				Object.assign(state, entry.data);
+			}
+		}
+
+		// Auto recap is ON by default, but an explicit /recap auto on|off choice should
+		// survive reload/resume. Older state entries do not have autoConfiguredByUser,
+		// so they still fall back to the CLI flag/default instead of silently pinning
+		// stale pre-fix values forever.
+		if (!state.autoConfiguredByUser) state.autoEnabled = Boolean(pi.getFlag("recap-auto"));
+		if (state.autoEnabled) scheduleAutoRecap(pi, ctx);
+	});
+
+	// Keep recap messages human-facing; do not feed them back to the model as memory.
+	pi.on("context", (event) => ({
+		messages: event.messages.filter((message: any) => !(message.role === "custom" && message.customType === CUSTOM_TYPE)),
+	}));
+
+	pi.on("agent_start", () => {
+		state.lastRenderedWasRecap = false;
+		if (idleTimer) clearTimeout(idleTimer);
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		state.lastCompletedTurnAt = Date.now();
+		state.lastRenderedWasRecap = false;
+		scheduleAutoRecap(pi, ctx);
+	});
+
+	pi.on("session_shutdown", () => {
+		if (idleTimer) clearTimeout(idleTimer);
+		idleTimer = undefined;
+	});
+
+	pi.registerCommand("recap", {
+		description: "Generate a one-line Return Capsule summary of the current session",
+		getArgumentCompletions: (prefix: string) => {
+			const values = ["full", "resume", "auto on", "auto off", "status"];
+			return values.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
+		},
+		handler: async (args, ctx) => {
+			const sub = args.trim().toLowerCase();
+			if (sub === "auto on" || sub === "on") {
+				state.autoEnabled = true;
+				state.autoConfiguredByUser = true;
+				pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+				if (ctx.hasUI) ctx.ui.notify("Auto recap enabled", "info");
+				return;
+			}
+			if (sub === "auto off" || sub === "off") {
+				state.autoEnabled = false;
+				state.autoConfiguredByUser = true;
+				if (idleTimer) clearTimeout(idleTimer);
+				idleTimer = undefined;
+				pi.appendEntry(STATE_TYPE, { ...state, updatedAt: Date.now() });
+				if (ctx.hasUI) ctx.ui.notify("Auto recap disabled", "info");
+				return;
+			}
+			if (sub === "auto" || sub === "status") {
+				if (ctx.hasUI) ctx.ui.notify(`Auto recap is ${state.autoEnabled ? "enabled" : "disabled"}`, "info");
+				return;
+			}
+			if (sub === "resume") {
+				const prompt = state.lastCapsule?.resumePrompt;
+				if (!prompt) {
+					if (ctx.hasUI) ctx.ui.notify("No recap capsule yet. Run /recap first.", "warning");
+					return;
+				}
+				ctx.ui.setEditorText(prompt);
+				if (ctx.hasUI) ctx.ui.notify("Resume prompt placed in editor", "info");
+				return;
+			}
+
+			await ctx.waitForIdle();
+			if (ctx.hasUI) ctx.ui.notify(sub === "full" ? "Opening Return Capsule..." : "Generating recap...", "info");
+			try {
+				const capsule = await renderRecap(pi, ctx, true);
+				if (sub === "full" && capsule) await showCapsuleOverlay(capsule, ctx);
+			} catch (error) {
+				if (ctx.hasUI) ctx.ui.notify(`Recap failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			}
+		},
+	});
+}

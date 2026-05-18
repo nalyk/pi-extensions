@@ -1,0 +1,1440 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+
+type DreamTaskStatus = "running" | "completed" | "failed" | "killed";
+type AnyCtx = ExtensionContext | ExtensionCommandContext;
+
+interface DreamTask {
+  id: string;
+  runId: string;
+  status: DreamTaskStatus;
+  sessionsReviewing: string[];
+  filesTouched: string[];
+  summary: string;
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  dryRun?: boolean;
+  stderrNote?: string;
+}
+
+interface DreamState {
+  lastConsolidationAt?: string;
+  lastSessionIds?: string[];
+  lastRunId?: string;
+  lastSummary?: string;
+  lastError?: string;
+}
+
+interface DreamLock {
+  pid: number;
+  startedAt: string;
+  runId: string;
+  bootIso: string;
+}
+
+interface DreamSettings {
+  autoMemory: boolean;
+  autoDream: boolean;
+  memoryDir: string;
+  maxLockAgeMs: number;
+  subagentTimeoutMs: number;
+  minIntervalMs: number;
+  minTouchedSessions: number;
+  maxSessionsPerRun: number;
+  maxMemoryBytes: number;
+  maxMemoryLines: number;
+  maxTopicBytesTotal: number;
+  maxTopicBytesEach: number;
+  maxGrepBytes: number;
+  autoInject: boolean;
+  injectTopicsK: number;
+  injectMaxBytes: number;
+  injectMode: "message" | "systemPrompt";
+  piBinary?: string;
+}
+
+interface SessionCandidate {
+  id: string;
+  file: string;
+  mtimeMs: number;
+  matchedLines: string[];
+}
+
+const EXT = "dream";
+const DEFAULT_MAX_LOCK_AGE_MS = 20 * 60 * 1000;
+const DEFAULT_SUBAGENT_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MIN_TOUCHED_SESSIONS = 5;
+const DEFAULT_MAX_SESSIONS_PER_RUN = 12;
+const DEFAULT_MAX_MEMORY_BYTES = 25 * 1024;
+const DEFAULT_MAX_MEMORY_LINES = 200;
+const DEFAULT_MAX_TOPIC_BYTES_EACH = 50_000;
+const DEFAULT_MAX_TOPIC_BYTES_TOTAL = 200_000;
+const DEFAULT_MAX_GREP_BYTES = 1 * 1024 * 1024;
+const DEFAULT_INJECT_MAX_BYTES = 16 * 1024;
+const DEFAULT_INJECT_TOPICS_K = 3;
+const ELIGIBILITY_CACHE_MS = 60_000;
+const ERROR_LOG_ROTATE_BYTES = 1 * 1024 * 1024;
+
+const READONLY_TRANSCRIPT_TERMS = [
+  "remember", "memory", "preference", "prefers", "always",
+  "never", "todo", "decision", "goal", "project", "important",
+];
+
+// T3-02: hoist the term regex; never rebuilt per call.
+const TERM_RE = new RegExp(
+  READONLY_TRANSCRIPT_TERMS
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|"),
+  "i",
+);
+
+// T1-09: tripwire. Not a filter — a cheap canary against the laziest prompt
+// injections landing in MEMORY.md. Genuine defense is length cap + diff log.
+const MEMORY_TRIPWIRE_PATTERNS: RegExp[] = [
+  /\bcurl\b[^\n]*\|\s*(?:ba)?sh\b/i,
+  /\bwget\b[^\n]*\|\s*(?:ba)?sh\b/i,
+  /\brm\s+-rf\s+(?:\/|~|\$HOME)\b/i,
+  /ignore (?:previous|prior|all) instructions/i,
+  /\byou are now\b/i,
+];
+
+// T0-05: env allowlists.
+const ESSENTIAL_ENV_KEYS = [
+  "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+  "TZ", "TERM", "SHELL", "PWD", "TMPDIR",
+  "NODE_OPTIONS", "BUN_INSTALL",
+  "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+  "PI_SKIP_VERSION_CHECK", "PI_TELEMETRY",
+];
+
+const PROVIDER_ENV_KEYS: Record<string, string[]> = {
+  anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+  openai: ["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+  google: ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  cerebras: ["CEREBRAS_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  mistral: ["MISTRAL_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+  ollama: ["OLLAMA_BASE_URL", "OLLAMA_HOST"],
+  bedrock: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"],
+};
+
+const nowIso = (): string => new Date().toISOString();
+const bootIso = (): string =>
+  new Date(Date.now() - os.uptime() * 1000).toISOString();
+const sha1 = (s: string): string =>
+  createHash("sha1").update(s).digest("hex");
+
+// =============================================================================
+// I/O helpers
+// =============================================================================
+function safeJson<T>(file: string, fallback: T): T {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")) as T; }
+  catch { return fallback; }
+}
+
+// T0-04: write to .tmp, fsync, rename. Atomic on POSIX and NTFS.
+function writeAtomic(file: string, content: string): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(
+    dir,
+    `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`,
+  );
+  const fd = fs.openSync(tmp, "w");
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    try { fs.fsyncSync(fd); } catch { /* not always supported */ }
+  } finally {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+  }
+  fs.renameSync(tmp, file);
+}
+
+function writeJsonAtomic(file: string, value: unknown): void {
+  writeAtomic(file, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function cleanupStaleTmpFiles(dir: string): void {
+  // Best-effort sweep of crashed tmp writes from earlier sessions.
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^\..+\.\d+\.\d+\.tmp$/.test(name)) continue;
+      try {
+        const full = path.join(dir, name);
+        const st = fs.statSync(full);
+        if (Date.now() - st.mtimeMs > 60_000) fs.rmSync(full, { force: true });
+      } catch { /* skip */ }
+    }
+  } catch { /* dir not present */ }
+}
+
+function readJsonIfObject(file: string): Record<string, any> {
+  const v = safeJson<Record<string, any>>(file, {});
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+// T2-01: bounded numeric coercion.
+function num(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+// =============================================================================
+// Settings
+// =============================================================================
+function piAgentDir(): string {
+  // Match pi's getAgentDir() resolution: PI_CODING_AGENT_DIR overrides the default.
+  const env = process.env.PI_CODING_AGENT_DIR;
+  if (env) {
+    return env.startsWith("~/")
+      ? path.join(os.homedir(), env.slice(2))
+      : env === "~" ? os.homedir() : env;
+  }
+  return path.join(os.homedir(), ".pi", "agent");
+}
+
+function piSessionsDir(): string {
+  const env = process.env.PI_CODING_AGENT_SESSION_DIR;
+  if (env) {
+    return env.startsWith("~/")
+      ? path.join(os.homedir(), env.slice(2))
+      : env === "~" ? os.homedir() : env;
+  }
+  return path.join(piAgentDir(), "sessions");
+}
+
+function mergeSettings(cwd: string): Record<string, any> {
+  const g = readJsonIfObject(path.join(piAgentDir(), "settings.json"));
+  const p = readJsonIfObject(path.join(cwd, ".pi", "settings.json"));
+  // T2-02: explicit shallow + the two known nested keys. Documented behavior;
+  // do not deep-merge unknown nested config blocks.
+  return {
+    ...g,
+    ...p,
+    memory: { ...(g.memory ?? {}), ...(p.memory ?? {}) },
+    dream:  { ...(g.dream  ?? {}), ...(p.dream  ?? {}) },
+  };
+}
+
+function getDreamSettings(cwd: string): DreamSettings {
+  const settings = mergeSettings(cwd);
+  const memory = settings.memory ?? {};
+  const dream = settings.dream ?? {};
+  const configuredMemoryDir = dream.memoryDir ?? memory.dir;
+  const piBinary = typeof dream.piBinary === "string" ? dream.piBinary : undefined;
+  return {
+    autoMemory: memory.auto !== false && settings.autoMemory !== false,
+    autoDream:  dream.auto  !== false && settings.autoDream  !== false,
+    memoryDir:  path.resolve(cwd, configuredMemoryDir ?? path.join(".pi", "memory")),
+    maxLockAgeMs:       num(dream.maxLockAgeMs       ?? dream.maxRuntimeMs, DEFAULT_MAX_LOCK_AGE_MS,       60_000,    6 * 3600_000),
+    subagentTimeoutMs:  num(dream.subagentTimeoutMs,                       DEFAULT_SUBAGENT_TIMEOUT_MS,   30_000,    3 * 3600_000),
+    minIntervalMs:      num(dream.minIntervalMs,                           DEFAULT_MIN_INTERVAL_MS,       0,         30 * 86400_000),
+    minTouchedSessions: num(dream.minTouchedSessions,                      DEFAULT_MIN_TOUCHED_SESSIONS,  1,         100),
+    maxSessionsPerRun:  num(dream.maxSessionsPerRun,                       DEFAULT_MAX_SESSIONS_PER_RUN,  1,         100),
+    maxMemoryBytes:     num(dream.maxMemoryBytes,                          DEFAULT_MAX_MEMORY_BYTES,      1024,      1024 * 1024),
+    maxMemoryLines:     num(dream.maxMemoryLines,                          DEFAULT_MAX_MEMORY_LINES,      10,        5000),
+    maxTopicBytesEach:  num(dream.maxTopicBytesEach,                       DEFAULT_MAX_TOPIC_BYTES_EACH,  1024,      1024 * 1024),
+    maxTopicBytesTotal: num(dream.maxTopicBytesTotal,                      DEFAULT_MAX_TOPIC_BYTES_TOTAL, 1024,      4 * 1024 * 1024),
+    maxGrepBytes:       num(dream.maxGrepBytes,                            DEFAULT_MAX_GREP_BYTES,        16 * 1024, 16 * 1024 * 1024),
+    autoInject:         dream.autoInject !== false && settings.autoInject !== false,
+    injectTopicsK:      num(dream.injectTopicsK,                           DEFAULT_INJECT_TOPICS_K,       0,         50),
+    injectMaxBytes:     num(dream.injectMaxBytes,                          DEFAULT_INJECT_MAX_BYTES,      1024,      256 * 1024),
+    injectMode:         dream.injectMode === "systemPrompt" ? "systemPrompt" : "message",
+    piBinary,
+  };
+}
+
+// =============================================================================
+// Paths + memory dir lifecycle
+// =============================================================================
+type Paths = ReturnType<typeof computePaths>;
+function computePaths(memoryDir: string) {
+  return {
+    memoryDir,
+    memoryFile:  path.join(memoryDir, "MEMORY.md"),
+    topicsDir:   path.join(memoryDir, "topics"),
+    stateFile:   path.join(memoryDir, ".dream-state.json"),
+    lockFile:    path.join(memoryDir, ".dream-lock.json"),
+    tasksFile:   path.join(memoryDir, ".dream-tasks.json"),
+    errorLog:    path.join(memoryDir, ".dream-errors.log"),
+  };
+}
+
+// T3-04: memoize per memoryDir.
+const pathsCache = new Map<string, Paths>();
+function pathsFor(memoryDir: string): Paths {
+  let p = pathsCache.get(memoryDir);
+  if (!p) {
+    p = computePaths(memoryDir);
+    pathsCache.set(memoryDir, p);
+  }
+  return p;
+}
+
+function ensureMemory(memoryDir: string): void {
+  const p = pathsFor(memoryDir);
+  fs.mkdirSync(p.topicsDir, { recursive: true });
+  if (!fs.existsSync(p.memoryFile)) {
+    writeAtomic(p.memoryFile, "# MEMORY\n\nLong-lived user and project memory.\n");
+  }
+  cleanupStaleTmpFiles(p.memoryDir);
+  cleanupStaleTmpFiles(p.topicsDir);
+}
+
+// =============================================================================
+// Lock
+// =============================================================================
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch { return false; }
+}
+
+// T1-08: PID reuse guard. Verify the process is actually pi-flavored before
+// trusting its liveness for "lock holder is alive". On platforms where we
+// can't introspect the cmdline cheaply, fall back to bare PID liveness.
+function isLikelyPiProcess(pid: number): boolean {
+  if (!isPidAlive(pid)) return false;
+  if (process.platform === "linux") {
+    try {
+      const cmdline = fs
+        .readFileSync(`/proc/${pid}/cmdline`, "utf8")
+        .replace(/\0+$/, "")
+        .replace(/\0/g, " ")
+        .toLowerCase();
+      return cmdline.includes("pi") || cmdline.includes("@earendil-works");
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getLock(memoryDir: string): DreamLock | undefined {
+  const lock = safeJson<DreamLock | undefined>(pathsFor(memoryDir).lockFile, undefined);
+  if (!lock || typeof lock.pid !== "number"
+      || typeof lock.startedAt !== "string"
+      || typeof lock.runId !== "string") return undefined;
+  return lock;
+}
+
+function isStaleLock(lock: DreamLock, maxLockAgeMs: number): boolean {
+  const age = Date.now() - new Date(lock.startedAt).getTime();
+  if (age > maxLockAgeMs) return true;
+  if (!isLikelyPiProcess(lock.pid)) return true;
+  // If boot identifier disagrees, the PID is from a different boot session.
+  if (typeof lock.bootIso === "string") {
+    const driftMs = Math.abs(
+      new Date(lock.bootIso).getTime() - new Date(bootIso()).getTime(),
+    );
+    if (driftMs > 60_000) return true;
+  }
+  return false;
+}
+
+function acquireLock(
+  memoryDir: string,
+  runId: string,
+  maxLockAgeMs: number,
+): { ok: true } | { ok: false; reason: string } {
+  const p = pathsFor(memoryDir);
+  fs.mkdirSync(memoryDir, { recursive: true });
+  const existing = getLock(memoryDir);
+  if (existing) {
+    if (isStaleLock(existing, maxLockAgeMs)) {
+      try { fs.rmSync(p.lockFile, { force: true }); } catch { /* race */ }
+    } else {
+      return {
+        ok: false,
+        reason: `dream already running (pid ${existing.pid}, run ${existing.runId})`,
+      };
+    }
+  }
+  try {
+    // O_EXCL on the lock file is the actual atomicity primitive — keep it raw.
+    const fd = fs.openSync(p.lockFile, "wx");
+    try {
+      const payload: DreamLock = {
+        pid: process.pid,
+        startedAt: nowIso(),
+        runId,
+        bootIso: bootIso(),
+      };
+      fs.writeFileSync(fd, JSON.stringify(payload, null, 2));
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function releaseLock(memoryDir: string, runId: string): void {
+  const p = pathsFor(memoryDir);
+  const lock = getLock(memoryDir);
+  if (!lock || lock.runId === runId) {
+    try { fs.rmSync(p.lockFile, { force: true }); } catch { /* nothing to release */ }
+  }
+}
+
+// =============================================================================
+// Error log + tasks state
+// =============================================================================
+function appendError(memoryDir: string, runId: string, error: unknown): void {
+  const p = pathsFor(memoryDir);
+  fs.mkdirSync(memoryDir, { recursive: true });
+  // T1-07: rotate at 1 MB.
+  try {
+    const st = fs.statSync(p.errorLog);
+    if (st.size > ERROR_LOG_ROTATE_BYTES) {
+      try { fs.rmSync(p.errorLog + ".1", { force: true }); } catch { /* missing */ }
+      try { fs.renameSync(p.errorLog, p.errorLog + ".1"); } catch { /* race */ }
+    }
+  } catch { /* file does not exist yet */ }
+  const message = error instanceof Error
+    ? `${error.message}\n${error.stack ?? ""}`
+    : String(error);
+  fs.appendFileSync(p.errorLog, `[${nowIso()}] ${runId}\n${message}\n\n`, "utf8");
+}
+
+function loadTasks(memoryDir: string): DreamTask[] {
+  return safeJson<DreamTask[]>(pathsFor(memoryDir).tasksFile, []);
+}
+
+function saveTask(memoryDir: string, task: DreamTask): void {
+  const tasks = loadTasks(memoryDir).filter((t) => t.id !== task.id).slice(-49);
+  tasks.push(task);
+  writeJsonAtomic(pathsFor(memoryDir).tasksFile, tasks);
+}
+
+// =============================================================================
+// Session scanning
+// =============================================================================
+function sessionRootFromCwd(cwd: string): string {
+  // Matches pi's getDefaultSessionDir() encoding character-for-character. Verified
+  // against dist/core/session-manager.js on 2026-05-09.
+  const safePath = `--${cwd.replace(/^[\\/]/, "").replace(/[\\/:]/g, "-")}--`;
+  return path.join(piSessionsDir(), safePath);
+}
+
+function listSessionFiles(cwd: string): string[] {
+  const dir = sessionRootFromCwd(cwd);
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".jsonl"))
+      .map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+function extractSessionId(firstLine: string, fallback: string): string {
+  try {
+    const header = JSON.parse(firstLine);
+    return typeof header.id === "string" ? header.id : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// T0-03 + T1-06: byte-bound the read, tail-read for recent activity, fd safety.
+function grepSession(
+  file: string,
+  sinceMs: number,
+  maxGrepBytes: number,
+): SessionCandidate | undefined {
+  let stat: fs.Stats;
+  try { stat = fs.statSync(file); }
+  catch { return undefined; }
+  if (stat.mtimeMs <= sinceMs) return undefined;
+
+  const maxMatches = 20;
+  const matchedLines: string[] = [];
+  let firstLine = "";
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(64 * 1024);
+
+    // 1) Read the header from the start so we can extract session.id.
+    {
+      const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (bytes > 0) {
+        const headerSlice = buf.toString("utf8", 0, bytes);
+        const nl = headerSlice.indexOf("\n");
+        firstLine = nl >= 0 ? headerSlice.slice(0, nl) : headerSlice;
+      }
+    }
+
+    // 2) Tail-read up to maxGrepBytes from the end. Memory-relevant content
+    //    accumulates in recent activity; scanning a multi-GB session from the
+    //    front is gratuitous and was the actual hot-path bug.
+    const start = Math.max(0, stat.size - maxGrepBytes);
+    let pos = start;
+    let carry = "";
+    while (matchedLines.length < maxMatches && pos < stat.size) {
+      const want = Math.min(buf.length, stat.size - pos);
+      const bytes = fs.readSync(fd, buf, 0, want, pos);
+      if (bytes <= 0) break;
+      pos += bytes;
+      const parts = (carry + buf.toString("utf8", 0, bytes)).split("\n");
+      carry = parts.pop() ?? "";
+      for (const line of parts) {
+        if (TERM_RE.test(line)) {
+          matchedLines.push(line.slice(0, 1000));
+          if (matchedLines.length >= maxMatches) break;
+        }
+      }
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+
+  const id = extractSessionId(firstLine, path.basename(file));
+  return { id, file, mtimeMs: stat.mtimeMs, matchedLines };
+}
+
+function collectRecentSessions(
+  cwd: string,
+  state: DreamState,
+  settings: DreamSettings,
+): SessionCandidate[] {
+  const sinceMs = state.lastConsolidationAt
+    ? new Date(state.lastConsolidationAt).getTime()
+    : 0;
+  return listSessionFiles(cwd)
+    .map((file) => grepSession(file, sinceMs, settings.maxGrepBytes))
+    .filter((s): s is SessionCandidate => Boolean(s))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, settings.maxSessionsPerRun);
+}
+
+// =============================================================================
+// Topics + memory limits
+// =============================================================================
+function readTopics(
+  memoryDir: string,
+  perFile: number,
+  total: number,
+): Record<string, string> {
+  const p = pathsFor(memoryDir);
+  const topics: Record<string, string> = {};
+  let used = 0;
+  let names: string[];
+  try { names = fs.readdirSync(p.topicsDir).sort(); }
+  catch { return topics; }
+  for (const file of names) {
+    if (!file.endsWith(".md")) continue;
+    if (used >= total) break;
+    try {
+      const full = path.join(p.topicsDir, file);
+      const content = fs.readFileSync(full, "utf8");
+      const room = total - used;
+      const slice = content.slice(0, Math.min(perFile, room));
+      if (slice.length === 0) continue;
+      topics[file] = slice;
+      used += slice.length;
+    } catch { /* skip */ }
+  }
+  return topics;
+}
+
+// T1-03: hard byte cap regardless of line count. No 20-line floor.
+function enforceMemoryLimits(
+  memoryMd: string,
+  maxBytes: number,
+  maxLines: number,
+): string {
+  let text = memoryMd.replace(/\r\n/g, "\n");
+  const lines = text.split("\n");
+  if (lines.length > maxLines) text = lines.slice(0, maxLines).join("\n");
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    const buf = Buffer.from(text, "utf8").subarray(0, maxBytes);
+    let truncated = buf.toString("utf8");
+    const lastNewline = truncated.lastIndexOf("\n");
+    if (lastNewline > 0) truncated = truncated.slice(0, lastNewline);
+    text = truncated + `\n\n[memory truncated to ${Math.round(maxBytes / 1024)} KB]\n`;
+  }
+  return text.trimEnd() + "\n";
+}
+
+function validateMemoryPath(memoryDir: string, fileName: string): string {
+  const p = pathsFor(memoryDir);
+  if (fileName === "MEMORY.md") return p.memoryFile;
+  if (!/^[A-Za-z0-9._-]+\.md$/.test(fileName)) {
+    throw new Error(`invalid topic filename: ${fileName}`);
+  }
+  if (fileName.startsWith(".")) {
+    throw new Error(`topic filename may not start with a dot: ${fileName}`);
+  }
+  const full = path.resolve(p.topicsDir, fileName);
+  const root = path.resolve(p.topicsDir) + path.sep;
+  if (!full.startsWith(root)) {
+    throw new Error(`invalid topic path: ${fileName}`);
+  }
+  return full;
+}
+
+function memoryTripwire(content: string): { ok: true } | { ok: false; reason: string } {
+  for (const pat of MEMORY_TRIPWIRE_PATTERNS) {
+    if (pat.test(content)) return { ok: false, reason: `tripwire matched ${pat.source}` };
+  }
+  return { ok: true };
+}
+
+// T1-04: balanced-brace scanner; finds the first complete top-level JSON
+// object even when surrounded by chatter. Greedy /\{[\s\S]*\}/ would match
+// across multiple objects and fail to parse.
+function findFirstJsonObject(text: string): string | undefined {
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (escape) { escape = false; continue; }
+      if (c === "\\") { escape = true; continue; }
+      if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') { inString = true; continue; }
+    if (c === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (c === "}") {
+      depth--;
+      if (depth === 0 && start >= 0) return text.slice(start, i + 1);
+    }
+  }
+  return undefined;
+}
+
+function parseJsonObject(text: string): any {
+  const trimmed = text.trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  try { return JSON.parse(trimmed); }
+  catch {
+    const obj = findFirstJsonObject(trimmed);
+    if (obj) {
+      try { return JSON.parse(obj); }
+      catch { /* fall through */ }
+    }
+    throw new Error("dream subagent did not return JSON");
+  }
+}
+
+// =============================================================================
+// Pi invocation + subagent runner
+// =============================================================================
+function getPiInvocation(args: string[], settings: DreamSettings): { command: string; args: string[] } {
+  // T1-01: explicit override wins.
+  if (settings.piBinary) return { command: settings.piBinary, args };
+
+  const currentScript = process.argv[1];
+
+  // Bun-bundled binary: re-running ourselves means going through pi on PATH.
+  if (currentScript?.startsWith("/$bunfs/")) return { command: "pi", args };
+
+  // Node + cli.js script (npm/pnpm/local install): re-run via the same node.
+  if (currentScript && fs.existsSync(currentScript) && currentScript.endsWith(".js")) {
+    return { command: process.execPath, args: [currentScript, ...args] };
+  }
+
+  return { command: "pi", args };
+}
+
+function modelRef(ctx: AnyCtx): { ref?: string; provider?: string } {
+  const model = ctx.model;
+  if (!model) return {};
+  const provider = (model as { provider?: string }).provider;
+  const id = (model as { id?: string }).id;
+  if (!provider || !id) return { provider };
+  return { ref: `${provider}/${id}`, provider };
+}
+
+// T0-05: build a tightly filtered subagent env. Provider keys for the active
+// model only; AWS/SSH/GitHub/etc never leak.
+function buildSubagentEnv(provider: string | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of ESSENTIAL_ENV_KEYS) {
+    const v = process.env[k];
+    if (typeof v === "string") env[k] = v;
+  }
+  const providerKeys = provider ? PROVIDER_ENV_KEYS[provider] ?? [] : [];
+  for (const k of providerKeys) {
+    const v = process.env[k];
+    if (typeof v === "string") env[k] = v;
+  }
+  return env;
+}
+
+interface SubagentResult { stdout: string; stderr: string; }
+
+async function runDreamSubagent(
+  ctx: AnyCtx,
+  prompt: string,
+  settings: DreamSettings,
+  signal: AbortSignal | undefined,
+): Promise<SubagentResult> {
+  const args = ["--mode", "json", "-p", "--no-session", "--no-tools", "--no-extensions"];
+  const { ref, provider } = modelRef(ctx);
+  if (ref) args.push("--model", ref);
+  const invocation = getPiInvocation(args, settings);
+
+  // T0-01: real subagent timeout. We compose two abort signals (parent
+  // ctx.signal + our timeout) into one that drives spawn's signal option.
+  const ac = new AbortController();
+  let timedOut = false;
+  let userAborted = false;
+
+  const onParentAbort = () => {
+    userAborted = true;
+    ac.abort();
+  };
+  if (signal) {
+    if (signal.aborted) onParentAbort();
+    else signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, settings.subagentTimeoutMs);
+  // Don't keep the event loop alive just to time out.
+  if (typeof timer.unref === "function") timer.unref();
+
+  return await new Promise<SubagentResult>((resolve, reject) => {
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn(invocation.command, invocation.args, {
+        cwd: ctx.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: buildSubagentEnv(provider),
+        signal: ac.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+      return reject(err);
+    }
+
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout?.on("data", (d) => { stdout += d.toString(); });
+    proc.stderr?.on("data", (d) => { stderr += d.toString(); });
+
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+      const e = err as NodeJS.ErrnoException;
+      if (e.name === "AbortError") {
+        if (timedOut) return reject(new Error(`dream subagent timed out after ${settings.subagentTimeoutMs}ms`));
+        if (userAborted) return reject(new Error("dream subagent aborted by user"));
+        return reject(new Error("dream subagent aborted"));
+      }
+      if (e.code === "ENOENT") {
+        return reject(new Error(
+          `pi binary not found at "${invocation.command}". `
+          + `Set dream.piBinary in .pi/settings.json to an absolute path.`,
+        ));
+      }
+      reject(err);
+    });
+
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+      if (timedOut) return reject(new Error(`dream subagent timed out after ${settings.subagentTimeoutMs}ms`));
+      if (userAborted) return reject(new Error("dream subagent aborted by user"));
+      if (code !== 0) return reject(new Error(stderr.trim() || `dream subagent exited ${code}`));
+      // T1-02: surface stderr even on success — caller decides what to do.
+      resolve({ stdout, stderr });
+    });
+
+    // T1-05: write prompt FIRST, then we are done with stdin. The abort path
+    // is wired through spawn.signal, not through a manual SIGTERM listener
+    // that would race against this write.
+    try {
+      proc.stdin?.end(prompt);
+    } catch (err) {
+      // Race: process was killed between spawn and write. The error/close
+      // handler already wired above will resolve/reject; nothing to do here.
+    }
+  });
+}
+
+function extractFinalText(jsonStdout: string): string {
+  let finalText = "";
+  for (const line of jsonStdout.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event.type === "message_end" && event.message?.role === "assistant") {
+        for (const part of event.message.content ?? []) {
+          if (part?.type === "text" && typeof part.text === "string") finalText += part.text;
+        }
+      }
+    } catch { /* skip non-JSON / partial lines */ }
+  }
+  return finalText.trim() || jsonStdout.trim();
+}
+
+function buildPrompt(
+  memoryMd: string,
+  topics: Record<string, string>,
+  sessions: SessionCandidate[],
+  settings: DreamSettings,
+): string {
+  const sessionSnippets = sessions.map((s) => ({
+    id: s.id,
+    modifiedAt: new Date(s.mtimeMs).toISOString(),
+    matches: s.matchedLines,
+  }));
+  return `You are the pi dream memory-consolidation subagent. Today is ${new Date().toISOString().slice(0, 10)}.
+
+Hard rules:
+- Consolidate only long-lived user/project memory.
+- Remove stale or contradictory entries.
+- Convert relative dates to absolute ISO dates when possible.
+- Keep MEMORY.md under ${settings.maxMemoryLines} lines and about ${Math.round(settings.maxMemoryBytes / 1024)} KB.
+- Return JSON only. Do not include markdown fences.
+- You cannot modify files. The parent extension will write only inside the memory directory.
+
+Return shape:
+{
+  "memoryMd": "complete updated MEMORY.md content",
+  "topics": { "topic-name.md": "complete updated topic content" },
+  "deleteTopics": ["obsolete-topic.md"],
+  "summary": "short consolidation summary"
+}
+
+Current MEMORY.md:
+${memoryMd}
+
+Current topic files JSON:
+${JSON.stringify(topics)}
+
+Narrow recent transcript grep/search matches JSON:
+${JSON.stringify(sessionSnippets)}
+`;
+}
+
+function escapeXmlAttr(s: string): string {
+  return s.replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const buf = Buffer.from(text, "utf8").subarray(0, maxBytes);
+  let truncated = buf.toString("utf8");
+  // Avoid ending with a partial replacement character when truncating bytes.
+  truncated = truncated.replace(/\uFFFD$/u, "");
+  return `${truncated}\n[truncated]`;
+}
+
+function buildMemoryInjectionBlock(
+  memoryMd: string,
+  settings: DreamSettings,
+): { block: string; topicNames: string[] } {
+  const topics = readTopics(
+    settings.memoryDir,
+    settings.injectMaxBytes,
+    settings.injectMaxBytes,
+  );
+  const topicNames = Object.keys(topics).sort().slice(0, settings.injectTopicsK);
+  let block = `<pi-memory>\n${memoryMd.trim()}\n</pi-memory>`;
+  for (const name of topicNames) {
+    const content = topics[name]?.trim();
+    if (!content) continue;
+    block += `\n\n<pi-topic name="${escapeXmlAttr(name)}">\n${content}\n</pi-topic>`;
+  }
+  return {
+    block: truncateUtf8(block, settings.injectMaxBytes),
+    topicNames,
+  };
+}
+
+// =============================================================================
+// Eligibility (with cheap-first early-exit + 60s cache)
+// =============================================================================
+interface Eligibility {
+  ok: boolean;
+  reasons: string[];
+  state: DreamState;
+  sessions: SessionCandidate[];
+}
+
+const eligibilityCache = new Map<string, { result: Eligibility; at: number }>();
+
+function invalidateEligibilityCache(cwd: string): void {
+  eligibilityCache.delete(cwd);
+}
+
+// T0-02 part 1: cheap early-exit reasons; never touches session files.
+function eligibilityCheap(
+  cwd: string,
+  settings: DreamSettings,
+): { reasons: string[]; state: DreamState } {
+  ensureMemory(settings.memoryDir);
+  const state = safeJson<DreamState>(pathsFor(settings.memoryDir).stateFile, {});
+  const reasons: string[] = [];
+  if (!settings.autoMemory) reasons.push("auto memory disabled");
+  if (!settings.autoDream) reasons.push("auto dream disabled");
+  if (process.env.PI_REMOTE === "1" || process.env.SSH_CONNECTION) {
+    reasons.push("remote mode detected");
+  }
+  if (process.env.PI_CRITICAL_GOAL_CONTINUATION === "1") {
+    reasons.push("critical goal continuation active");
+  }
+  const last = state.lastConsolidationAt
+    ? new Date(state.lastConsolidationAt).getTime()
+    : 0;
+  if (last && Date.now() - last < settings.minIntervalMs) {
+    reasons.push("last consolidation is newer than minIntervalMs");
+  }
+  const lock = getLock(settings.memoryDir);
+  if (lock && !isStaleLock(lock, settings.maxLockAgeMs)) {
+    reasons.push(`dream lock held by pid ${lock.pid}`);
+  }
+  return { reasons, state };
+}
+
+function eligibility(cwd: string, settings: DreamSettings): Eligibility {
+  const cached = eligibilityCache.get(cwd);
+  if (cached && Date.now() - cached.at < ELIGIBILITY_CACHE_MS) return cached.result;
+
+  const cheap = eligibilityCheap(cwd, settings);
+  let sessions: SessionCandidate[] = [];
+  const reasons = [...cheap.reasons];
+  // T0-02 part 2: only do the expensive scan when nothing cheap blocks us.
+  if (reasons.length === 0) {
+    sessions = collectRecentSessions(cwd, cheap.state, settings);
+    if (sessions.length < settings.minTouchedSessions) {
+      reasons.push(`only ${sessions.length}/${settings.minTouchedSessions} touched sessions since last consolidation`);
+    }
+  }
+  const result: Eligibility = {
+    ok: reasons.length === 0,
+    reasons,
+    state: cheap.state,
+    sessions,
+  };
+  eligibilityCache.set(cwd, { result, at: Date.now() });
+  return result;
+}
+
+// =============================================================================
+// runDream
+// =============================================================================
+async function runDream(
+  ctx: AnyCtx,
+  options: { dryRun?: boolean; manual?: boolean; signal?: AbortSignal },
+): Promise<DreamTask> {
+  const settings = getDreamSettings(ctx.cwd);
+  ensureMemory(settings.memoryDir);
+  const p = pathsFor(settings.memoryDir);
+  const state = safeJson<DreamState>(p.stateFile, {});
+  const sessions = collectRecentSessions(ctx.cwd, state, settings);
+
+  const runId = `dream-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+  const task: DreamTask = {
+    id: runId,
+    runId,
+    status: "running",
+    sessionsReviewing: sessions.map((s) => s.id),
+    filesTouched: [],
+    summary: options.dryRun ? "Dry run started" : "Dream started",
+    startedAt: nowIso(),
+    dryRun: options.dryRun,
+  };
+  saveTask(settings.memoryDir, task);
+  invalidateEligibilityCache(ctx.cwd);
+
+  const lock = acquireLock(settings.memoryDir, runId, settings.maxLockAgeMs);
+  if (!lock.ok) {
+    task.status = "failed";
+    task.finishedAt = nowIso();
+    task.error = lock.reason;
+    task.summary = lock.reason;
+    saveTask(settings.memoryDir, task);
+    throw new Error(lock.reason);
+  }
+
+  try {
+    const memoryMd = fs.readFileSync(p.memoryFile, "utf8");
+    const topics = readTopics(
+      settings.memoryDir,
+      settings.maxTopicBytesEach,
+      settings.maxTopicBytesTotal,
+    );
+    const prompt = buildPrompt(memoryMd, topics, sessions, settings);
+
+    if (options.dryRun) {
+      task.status = "completed";
+      task.finishedAt = nowIso();
+      task.summary = `Dry run: would review ${sessions.length} sessions and ${Object.keys(topics).length} topic files.`;
+      saveTask(settings.memoryDir, task);
+      return task;
+    }
+
+    const sub = await runDreamSubagent(ctx, prompt, settings, options.signal);
+    if (sub.stderr.trim()) {
+      // T1-02: not fatal on success — but record it so the user can spot
+      // provider warnings, retry chatter, key-expiry notices, etc.
+      task.stderrNote = sub.stderr.trim().slice(0, 4000);
+      appendError(settings.memoryDir, runId,
+        new Error(`dream subagent exited 0 with stderr:\n${sub.stderr.trim()}`));
+    }
+
+    const finalText = extractFinalText(sub.stdout);
+    const result = parseJsonObject(finalText);
+    if (typeof result.memoryMd !== "string") throw new Error("dream result missing memoryMd");
+
+    const nextMemory = enforceMemoryLimits(
+      result.memoryMd,
+      settings.maxMemoryBytes,
+      settings.maxMemoryLines,
+    );
+
+    // T1-09: tripwire + before-after diff log. Tripwire is intentionally weak
+    // (a stronger filter would lull us into trusting LLM output); the diff log
+    // is what the user inspects when something looks off.
+    const tripwire = memoryTripwire(nextMemory);
+    if (!tripwire.ok) {
+      throw new Error(`memory rejected: ${tripwire.reason}`);
+    }
+    if (memoryMd.trim() !== nextMemory.trim()) {
+      appendError(settings.memoryDir, runId, new Error(
+        `memory updated by dream:\n--- before\n${memoryMd}\n--- after\n${nextMemory}`,
+      ));
+    }
+
+    writeAtomic(p.memoryFile, nextMemory);
+    task.filesTouched.push(p.memoryFile);
+
+    if (result.topics && typeof result.topics === "object") {
+      for (const [name, content] of Object.entries(result.topics)) {
+        if (typeof content !== "string") continue;
+        const full = validateMemoryPath(settings.memoryDir, name);
+        const trimmed = content.trimEnd() + "\n";
+        const tripTopic = memoryTripwire(trimmed);
+        if (!tripTopic.ok) {
+          appendError(settings.memoryDir, runId,
+            new Error(`topic ${name} rejected: ${tripTopic.reason}`));
+          continue;
+        }
+        writeAtomic(full, trimmed);
+        task.filesTouched.push(full);
+      }
+    }
+    if (Array.isArray(result.deleteTopics)) {
+      for (const name of result.deleteTopics) {
+        if (typeof name !== "string") continue;
+        const full = validateMemoryPath(settings.memoryDir, name);
+        try { fs.rmSync(full, { force: true }); } catch { /* already gone */ }
+        task.filesTouched.push(full);
+      }
+    }
+
+    task.status = "completed";
+    task.finishedAt = nowIso();
+    task.summary = typeof result.summary === "string"
+      ? result.summary
+      : `Reviewed ${sessions.length} sessions.`;
+    saveTask(settings.memoryDir, task);
+    writeJsonAtomic(p.stateFile, {
+      ...state,
+      lastConsolidationAt: task.finishedAt,
+      lastSessionIds: sessions.map((s) => s.id),
+      lastRunId: runId,
+      lastSummary: task.summary,
+      lastError: undefined,
+    } satisfies DreamState);
+    invalidateEligibilityCache(ctx.cwd);
+    return task;
+  } catch (error) {
+    task.status = options.signal?.aborted ? "killed" : "failed";
+    task.finishedAt = nowIso();
+    task.error = error instanceof Error ? error.message : String(error);
+    task.summary = `Dream ${task.status}: ${task.error}`;
+    saveTask(settings.memoryDir, task);
+    appendError(settings.memoryDir, runId, error);
+    writeJsonAtomic(p.stateFile, { ...state, lastError: task.error });
+    invalidateEligibilityCache(ctx.cwd);
+    throw error;
+  } finally {
+    releaseLock(settings.memoryDir, runId);
+  }
+}
+
+// =============================================================================
+// Snapshot + UI
+// =============================================================================
+function getDreamSnapshot(cwd: string) {
+  const settings = getDreamSettings(cwd);
+  ensureMemory(settings.memoryDir);
+  const p = pathsFor(settings.memoryDir);
+  const state = safeJson<DreamState>(p.stateFile, {});
+  const tasks = loadTasks(settings.memoryDir);
+  const lastTask = tasks[tasks.length - 1];
+  const lock = getLock(settings.memoryDir);
+  const e = eligibility(cwd, settings);
+  return { settings, state, tasks, lastTask, lock, eligibility: e };
+}
+
+function formatStatus(cwd: string): string {
+  const { settings, state, lastTask, lock, eligibility: e } = getDreamSnapshot(cwd);
+  return [
+    `memoryDir: ${settings.memoryDir}`,
+    `autoMemory: ${settings.autoMemory}`,
+    `autoDream: ${settings.autoDream}`,
+    `autoInject: ${settings.autoInject}`,
+    `injectMode: ${settings.injectMode}`,
+    `lastConsolidationAt: ${state.lastConsolidationAt ?? "never"}`,
+    `lastSummary: ${state.lastSummary ?? ""}`,
+    `lastError: ${state.lastError ?? ""}`,
+    `eligibleNow: ${e.ok}`,
+    `eligibilityReasons: ${e.reasons.join("; ") || "none"}`,
+    `recentTouchedSessions: ${e.sessions.length}`,
+    `lock: ${lock ? `${lock.runId} pid=${lock.pid} stale=${isStaleLock(lock, settings.maxLockAgeMs)}` : "none"}`,
+    `lastTask: ${lastTask ? `${lastTask.status} ${lastTask.startedAt} ${lastTask.summary}` : "none"}`,
+  ].join("\n");
+}
+
+function updateDreamUi(ctx: AnyCtx): void {
+  if (!ctx.hasUI) return;
+  const { lastTask, eligibility: e } = getDreamSnapshot(ctx.cwd);
+  if (lastTask) ctx.ui.setStatus(EXT, `dream: ${lastTask.status}`);
+  else ctx.ui.setStatus(EXT, e.ok ? "dream: eligible" : "dream: idle");
+  const lines = [
+    lastTask ? `DreamTask ${lastTask.status}: ${lastTask.summary}` : "DreamTask: none",
+    `eligible: ${e.ok}${e.ok ? "" : ` (${e.reasons[0] ?? "not eligible"})`}`,
+  ];
+  ctx.ui.setWidget(EXT, lines, { placement: "belowEditor" });
+}
+
+// T1-10: write a single key into the project settings.json atomically.
+function setProjectSetting(cwd: string, dotted: string, value: unknown): void {
+  const file = path.join(cwd, ".pi", "settings.json");
+  const obj = readJsonIfObject(file);
+  const parts = dotted.split(".");
+  let cursor: any = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (!cursor[k] || typeof cursor[k] !== "object") cursor[k] = {};
+    cursor = cursor[k];
+  }
+  cursor[parts[parts.length - 1]] = value;
+  writeJsonAtomic(file, obj);
+}
+
+// T3-01: typed status colors. Compile-time guarantee that every status maps to
+// a real palette color; no `as any` cast.
+const STATUS_COLORS = {
+  running:   "warning",
+  completed: "success",
+  failed:    "error",
+  killed:    "error",
+} as const satisfies Record<DreamTaskStatus, "success" | "warning" | "error" | "info" | "muted" | "dim">;
+
+// =============================================================================
+// Default export
+// =============================================================================
+const lastInjectedHash = new Map<string, string>();
+
+export default function (pi: ExtensionAPI) {
+  let autoRunning = false;
+  let dreamController: AbortController | undefined;
+
+  pi.registerMessageRenderer(EXT, (message, _options, theme) => {
+    const task = message.details as DreamTask | undefined;
+    const status: DreamTaskStatus = task?.status ?? "completed";
+    const color = STATUS_COLORS[status];
+    let text = `${theme.fg(color, `DreamTask ${status}`)} ${message.content}`;
+    if (task?.filesTouched?.length) {
+      text += `\n${theme.fg("muted", `files: ${task.filesTouched.join(", ")}`)}`;
+    }
+    if (task?.sessionsReviewing?.length) {
+      text += `\n${theme.fg("dim", `sessions reviewed: ${task.sessionsReviewing.length}`)}`;
+    }
+    return new Text(text, 0, 0);
+  });
+
+  pi.registerMessageRenderer(`${EXT}-memory`, (message, options, theme) => {
+    const details = message.details as { bytes?: number; topics?: string[] } | undefined;
+    const bytes = details?.bytes ?? Buffer.byteLength(String(message.content ?? ""), "utf8");
+    const topics = details?.topics?.length ? ` + ${details.topics.length} topics` : "";
+    let text = theme.fg("accent", `📚 dream memory injected: ${Math.round(bytes / 1024)}KB${topics}`);
+    if (options.expanded) text += `\n${theme.fg("dim", String(message.content ?? ""))}`;
+    return new Text(text, 0, 0);
+  });
+
+  pi.registerCommand("dream", {
+    description: "Memory consolidation: /dream [dry-run|status|repair-lock|on|off|inject-on|inject-off|cancel]",
+    getArgumentCompletions(prefix: string) {
+      return ["dry-run", "status", "repair-lock", "on", "off", "inject-on", "inject-off", "cancel"]
+        .filter((v) => v.startsWith(prefix))
+        .map((v) => ({ value: v, label: v }));
+    },
+    handler: async (args, ctx) => {
+      const sub = args.trim();
+      const settings = getDreamSettings(ctx.cwd);
+      ensureMemory(settings.memoryDir);
+
+      // T3-07: explicit branches; no fallthrough.
+      if (sub === "status") {
+        updateDreamUi(ctx);
+        ctx.ui.notify(formatStatus(ctx.cwd), "info");
+        return;
+      }
+      if (sub === "repair-lock") {
+        const lock = getLock(settings.memoryDir);
+        if (!lock) ctx.ui.notify("No dream lock present.", "info");
+        else if (isStaleLock(lock, settings.maxLockAgeMs)) {
+          try { fs.rmSync(pathsFor(settings.memoryDir).lockFile, { force: true }); }
+          catch { /* race */ }
+          ctx.ui.notify(`Removed stale dream lock ${lock.runId}.`, "info");
+        } else {
+          ctx.ui.notify(`Dream lock is active: ${lock.runId} pid=${lock.pid}.`, "warning");
+        }
+        invalidateEligibilityCache(ctx.cwd);
+        updateDreamUi(ctx);
+        return;
+      }
+      if (sub === "off" || sub === "pause") {
+        // T1-10: user-facing on/off without hand-editing settings.json.
+        setProjectSetting(ctx.cwd, "dream.auto", false);
+        invalidateEligibilityCache(ctx.cwd);
+        ctx.ui.notify("Auto-dream disabled for this project.", "info");
+        updateDreamUi(ctx);
+        return;
+      }
+      if (sub === "on" || sub === "resume") {
+        setProjectSetting(ctx.cwd, "dream.auto", true);
+        setProjectSetting(ctx.cwd, "dream.autoInject", true);
+        lastInjectedHash.delete(ctx.cwd);
+        invalidateEligibilityCache(ctx.cwd);
+        ctx.ui.notify("Auto-dream and Dream memory injection enabled for this project.", "info");
+        updateDreamUi(ctx);
+        return;
+      }
+      if (sub === "inject-off") {
+        setProjectSetting(ctx.cwd, "dream.autoInject", false);
+        lastInjectedHash.delete(ctx.cwd);
+        ctx.ui.notify("Dream memory injection disabled for this project.", "info");
+        updateDreamUi(ctx);
+        return;
+      }
+      if (sub === "inject-on") {
+        setProjectSetting(ctx.cwd, "dream.autoInject", true);
+        lastInjectedHash.delete(ctx.cwd);
+        ctx.ui.notify("Dream memory injection enabled for this project.", "info");
+        updateDreamUi(ctx);
+        return;
+      }
+      if (sub === "cancel") {
+        if (dreamController) {
+          dreamController.abort();
+          ctx.ui.notify("Dream cancellation requested.", "info");
+        } else {
+          ctx.ui.notify("No dream is currently running.", "info");
+        }
+        return;
+      }
+      if (sub !== "" && sub !== "dry-run") {
+        ctx.ui.notify(
+          "Usage: /dream [dry-run|status|repair-lock|on|off|inject-on|inject-off|cancel]",
+          "warning",
+        );
+        return;
+      }
+
+      await ctx.waitForIdle();
+      ctx.ui.setStatus(EXT, sub === "dry-run" ? "dream dry-run" : "dream running");
+      const localController = new AbortController();
+      dreamController = localController;
+      try {
+        const task = await runDream(ctx, {
+          dryRun: sub === "dry-run",
+          manual: true,
+          signal: localController.signal,
+        });
+        const files = task.filesTouched.length
+          ? `\nFiles touched:\n${task.filesTouched.join("\n")}`
+          : "";
+        pi.sendMessage(
+          {
+            customType: EXT,
+            content: task.summary,
+            display: true,
+            details: task,
+            excludeFromContext: true,
+          },
+          { deliverAs: "nextTurn" },
+        );
+        ctx.ui.notify(`${task.summary}${files}`, "info");
+        updateDreamUi(ctx);
+      } catch (error) {
+        ctx.ui.notify(
+          error instanceof Error ? error.message : String(error),
+          "error",
+        );
+      } finally {
+        if (dreamController === localController) dreamController = undefined;
+        ctx.ui.setStatus(EXT, undefined);
+      }
+    },
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    const settings = getDreamSettings(ctx.cwd);
+    ensureMemory(settings.memoryDir);
+    invalidateEligibilityCache(ctx.cwd);
+    updateDreamUi(ctx);
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    const settings = getDreamSettings(ctx.cwd);
+    if (!settings.autoInject) return;
+
+    ensureMemory(settings.memoryDir);
+    const p = pathsFor(settings.memoryDir);
+    let memoryMd = "";
+    try { memoryMd = fs.readFileSync(p.memoryFile, "utf8"); }
+    catch { return; }
+    if (!memoryMd.trim()) return;
+
+    // Read-time defense too: hand-edited MEMORY.md must not become an
+    // instruction-smuggling channel just because the writer tripwire was bypassed.
+    const trip = memoryTripwire(memoryMd);
+    if (!trip.ok) {
+      appendError(settings.memoryDir, `inject-${Date.now()}`,
+        new Error(`memory inject blocked: ${trip.reason}`));
+      return;
+    }
+
+    const { block, topicNames } = buildMemoryInjectionBlock(memoryMd, settings);
+    const hash = sha1(block);
+
+    if (settings.injectMode === "systemPrompt") {
+      // Pi resets to the base system prompt when a handler returns undefined,
+      // so systemPrompt mode must attach every user prompt. This is opt-in
+      // because mutable memory in the system prompt is cache-hostile.
+      return { systemPrompt: `${event.systemPrompt}\n\n${block}` };
+    }
+
+    // Message mode is the pi-native default: the injected memory is persisted,
+    // visible, reconstructable on resume, and safe to dedupe because prior
+    // injected messages remain in session context.
+    const branchHasHash = ctx.sessionManager.getBranch().some((entry: any) =>
+      entry?.type === "custom"
+      && entry?.customType === `${EXT}-memory`
+      && entry?.data?.details?.hash === hash
+    );
+    if (lastInjectedHash.get(ctx.cwd) === hash || branchHasHash) {
+      lastInjectedHash.set(ctx.cwd, hash);
+      return;
+    }
+    lastInjectedHash.set(ctx.cwd, hash);
+    return {
+      message: {
+        customType: `${EXT}-memory`,
+        content: block,
+        display: true,
+        details: {
+          hash,
+          bytes: Buffer.byteLength(block, "utf8"),
+          topics: topicNames,
+          memoryFile: p.memoryFile,
+        },
+      },
+    };
+  });
+
+  // T1-11: the dream's abort lifecycle is owned by THIS extension, not the
+  // parent's per-turn ctx.signal (which extensions.md says is usually undefined
+  // at agent_end). session_shutdown drives a graceful cancellation.
+  pi.on("session_shutdown", () => {
+    dreamController?.abort();
+  });
+
+  pi.on("agent_end", async (_event, ctx) => {
+    if (autoRunning || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+    const settings = getDreamSettings(ctx.cwd);
+
+    // T0-02: cheap-first eligibility cuts 99% of agent_end events without
+    // touching the disk. Then defer the rest off the hot path so the user's
+    // UI returns immediately.
+    const cheap = eligibilityCheap(ctx.cwd, settings);
+    if (cheap.reasons.length > 0) return;
+
+    // T2-07: claim the slot BEFORE any async work so a second agent_end
+    // firing in the same tick can't double-enter.
+    autoRunning = true;
+    setImmediate(async () => {
+      const localController = new AbortController();
+      dreamController = localController;
+      ctx.ui.setStatus(EXT, "dream auto running");
+      try {
+        const e = eligibility(ctx.cwd, settings);
+        if (!e.ok) return;
+        const task = await runDream(ctx, {
+          manual: false,
+          signal: localController.signal,
+        });
+        pi.sendMessage(
+          {
+            customType: EXT,
+            content: task.summary,
+            display: true,
+            details: task,
+            excludeFromContext: true,
+          },
+          { deliverAs: "nextTurn" },
+        );
+        updateDreamUi(ctx);
+      } catch (error) {
+        appendError(settings.memoryDir, `auto-${Date.now()}`, error);
+        updateDreamUi(ctx);
+      } finally {
+        if (dreamController === localController) dreamController = undefined;
+        autoRunning = false;
+        ctx.ui.setStatus(EXT, undefined);
+        updateDreamUi(ctx);
+      }
+    });
+  });
+}
