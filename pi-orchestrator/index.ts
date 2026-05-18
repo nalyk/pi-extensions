@@ -2114,7 +2114,11 @@ export default function (pi: ExtensionAPI) {
         minimum: 0, maximum: 1000,
         description: "Sort priority. Lower number runs first. Default 100.",
       })),
-      metadata: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      metadata: Type.Optional(
+        Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()]), {
+          maxProperties: 16,
+        })
+      ),
     }),
     async execute(_id, params) {
       // T1-01: throw on error; never return {isError: true}.
@@ -2250,7 +2254,11 @@ export default function (pi: ExtensionAPI) {
         minimum: 0, maximum: 1000,
         description: "Sort priority. Lower number runs first.",
       })),
-      metadata: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      metadata: Type.Optional(
+        Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()]), {
+          maxProperties: 16,
+        })
+      ),
       addBlockedBy: Type.Optional(Type.Array(Type.String())),
       removeBlockedBy: Type.Optional(Type.Array(Type.String())),
       addBlocks: Type.Optional(Type.Array(Type.String())),
@@ -2454,9 +2462,25 @@ export default function (pi: ExtensionAPI) {
         minimum: 100, maximum: 24 * 3600 * 1000,
       })),
       outputFile: Type.Optional(Type.String()),
-      env: Type.Optional(Type.Record(Type.String(), Type.Any())),
-      metadata: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      env: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Number()]))),
+      metadata: Type.Optional(
+        Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()]), {
+          maxProperties: 16,
+        })
+      ),
     }),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    prepareArguments(args: any): any {
+      if (args && typeof args === "object" && "env" in args && args.env && typeof args.env === "object") {
+        const env: Record<string, string> = {};
+        for (const [k, v] of Object.entries(args.env as Record<string, unknown>)) {
+          if (typeof v === "string") env[k] = v;
+          else if (typeof v === "number" && Number.isFinite(v)) env[k] = String(v);
+        }
+        return { ...args, env };
+      }
+      return args;
+    },
     async execute(_id, params, signal, _onUpdate, ctx) {
       const p = startProcess(pi, ctx, params as StartProcessInput, signal);
       return ok(
@@ -2552,7 +2576,7 @@ export default function (pi: ExtensionAPI) {
     executionMode: "sequential",
     parameters: Type.Object({
       processTaskId: Type.String(),
-      signal: Type.Optional(Type.String()),
+      signal: Type.Optional(StringEnum(["SIGTERM", "SIGKILL", "SIGINT", "SIGHUP"] as const)),
       killAfterMs: Type.Optional(Type.Integer({
         minimum: 0, maximum: 60_000,
       })),
@@ -2566,7 +2590,7 @@ export default function (pi: ExtensionAPI) {
     executionMode: "sequential",
     parameters: Type.Object({
       task_id: Type.String(),
-      signal: Type.Optional(Type.String()),
+      signal: Type.Optional(StringEnum(["SIGTERM", "SIGKILL", "SIGINT", "SIGHUP"] as const)),
       killAfterMs: Type.Optional(Type.Integer({
         minimum: 0, maximum: 60_000,
       })),
