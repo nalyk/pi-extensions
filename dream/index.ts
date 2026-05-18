@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { join } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -10,6 +12,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { wrapUntrusted, UNTRUSTED_GUIDANCE } from "../_lib";
+import { validateDreamOutput } from "./validate";
+import { parseFactFile, serializeFact, type MemoryFact } from "./fact";
+import { topK } from "./retrieve";
+import { selectEvictionVictims, type FactFileInfo } from "./evict";
 
 type DreamTaskStatus = "running" | "completed" | "failed" | "killed";
 type AnyCtx = ExtensionContext | ExtensionCommandContext;
@@ -63,6 +69,7 @@ interface DreamSettings {
   maxBytesPerTopic: number;
   injectMode: "customMessage" | "systemPrompt";
   injectModeCacheBustingAcknowledged?: boolean;
+  maxTopics?: number;
   piBinary?: string;
 }
 
@@ -265,6 +272,7 @@ function getDreamSettings(cwd: string): DreamSettings {
     maxBytesPerTopic:   num(dream.maxBytesPerTopic,                        DEFAULT_MAX_BYTES_PER_TOPIC,   1024,      256 * 1024),
     injectMode:                         dream.injectMode === "systemPrompt" ? "systemPrompt" : "customMessage",
     injectModeCacheBustingAcknowledged: dream.injectModeCacheBustingAcknowledged === true,
+    maxTopics:  num(dream.maxTopics, 20, 1, 1000),
     piBinary,
   };
   if (result.injectMode === "systemPrompt") {
@@ -845,17 +853,23 @@ Hard rules:
 - Consolidate only long-lived user/project memory.
 - Remove stale or contradictory entries.
 - Convert relative dates to absolute ISO dates when possible.
-- Keep MEMORY.md under ${settings.maxMemoryLines} lines and about ${Math.round(settings.maxMemoryBytes / 1024)} KB.
-- Return JSON only. Do not include markdown fences.
 - You cannot modify files. The parent extension will write only inside the memory directory.
+- Return one or more <file> blocks. No other output.
 
-Return shape:
-{
-  "memoryMd": "complete updated MEMORY.md content",
-  "topics": { "topic-name.md": "complete updated topic content" },
-  "deleteTopics": ["obsolete-topic.md"],
-  "summary": "short consolidation summary"
-}
+Each <file> block must contain valid YAML frontmatter followed by the fact text:
+
+<file path="fact-name.md">
+---
+id: <unique-id>
+type: preference|decision|todo|context
+created: <ISO date>
+updated: <ISO date>
+source_sessions: ["<session-id>"]
+confidence: <0.0-1.0>
+reviewed_at: <ISO date>
+---
+Fact text here.
+</file>
 
 Current MEMORY.md:
 ${memoryMd}
@@ -884,21 +898,34 @@ function truncateUtf8(text: string, maxBytes: number): string {
   return `${truncated}\n[truncated]`;
 }
 
+function selectRelevantFacts(query: string, dir: string, k: number): MemoryFact[] {
+  const allFacts: MemoryFact[] = [];
+  let names: string[];
+  try { names = readdirSync(dir); }
+  catch { return []; }
+  for (const fileName of names.filter((f) => f.endsWith(".md") && f !== "MEMORY.md")) {
+    try {
+      const fact = parseFactFile(readFileSync(join(dir, fileName), "utf8"));
+      if (fact) allFacts.push(fact);
+    } catch { /* skip unreadable or unparseable files */ }
+  }
+  return topK(query, allFacts, k);
+}
+
 function buildMemoryInjectionBlock(
   memoryMd: string,
   settings: DreamSettings,
+  query: string,
 ): { block: string; topicNames: string[] } {
-  const topics = readTopics(
-    settings.memoryDir,
-    settings.maxBytesPerTopic ?? 32 * 1024,
-    settings.injectMaxBytes,
-  );
-  const topicNames = Object.keys(topics).sort().slice(0, settings.injectTopicsK);
+  const facts = selectRelevantFacts(query, settings.memoryDir, settings.injectTopicsK ?? 5);
+  const topicNames: string[] = [];
   let block = `<pi-memory>\n${memoryMd.trim()}\n</pi-memory>`;
-  for (const name of topicNames) {
-    const content = topics[name]?.trim();
-    if (!content) continue;
-    block += `\n\n<pi-topic name="${escapeXmlAttr(name)}">\n${content}\n</pi-topic>`;
+  for (const fact of facts) {
+    const serialized = serializeFact(fact).trim();
+    if (!serialized) continue;
+    const name = `${fact.id}.md`;
+    topicNames.push(name);
+    block += `\n\n<pi-topic name="${escapeXmlAttr(name)}">\n${serialized}\n</pi-topic>`;
   }
   return {
     block: truncateUtf8(block, settings.injectMaxBytes),
@@ -976,6 +1003,24 @@ function eligibility(cwd: string, settings: DreamSettings): Eligibility {
 }
 
 // =============================================================================
+// Eviction helper
+// =============================================================================
+function runEviction(dir: string, policy: { maxTopics: number; maxTotalBytes: number }): void {
+  let names: string[];
+  try { names = readdirSync(dir); }
+  catch { return; }
+  const infos: FactFileInfo[] = names
+    .filter((n) => n.endsWith(".md") && n !== "MEMORY.md")
+    .map((name) => {
+      const stat = statSync(join(dir, name));
+      return { name, mtime: stat.mtimeMs, bytes: stat.size };
+    });
+  for (const victim of selectEvictionVictims(infos, policy)) {
+    try { unlinkSync(join(dir, victim)); } catch { /* already gone */ }
+  }
+}
+
+// =============================================================================
 // runDream
 // =============================================================================
 async function runDream(
@@ -1022,14 +1067,8 @@ async function runDream(
     );
     const prompt = buildPrompt(memoryMd, topics, sessions, settings);
 
-    if (options.dryRun) {
-      task.status = "completed";
-      task.finishedAt = nowIso();
-      task.summary = `Dry run: would review ${sessions.length} sessions and ${Object.keys(topics).length} topic files.`;
-      saveTask(settings.memoryDir, task);
-      return task;
-    }
-
+    // T3.5: dry-run no longer exits here — the subagent always runs so the
+    // diff reflects what would actually be written.
     const sub = await runDreamSubagent(ctx, prompt, settings, options.signal);
     if (sub.stderr.trim()) {
       // T1-02: not fatal on success — but record it so the user can spot
@@ -1040,60 +1079,58 @@ async function runDream(
     }
 
     const finalText = extractFinalText(sub.stdout);
-    const result = parseJsonObject(finalText);
-    if (typeof result.memoryMd !== "string") throw new Error("dream result missing memoryMd");
 
-    const nextMemory = enforceMemoryLimits(
-      result.memoryMd,
-      settings.maxMemoryBytes,
-      settings.maxMemoryLines,
-    );
-
-    // T1-09: tripwire + before-after diff log. Tripwire is intentionally weak
-    // (a stronger filter would lull us into trusting LLM output); the diff log
-    // is what the user inspects when something looks off.
-    const tripwire = memoryTripwire(nextMemory);
-    if (!tripwire.ok) {
-      throw new Error(`memory rejected: ${tripwire.reason}`);
-    }
-    if (memoryMd.trim() !== nextMemory.trim()) {
-      appendError(settings.memoryDir, runId, new Error(
-        `memory updated by dream:\n--- before\n${memoryMd}\n--- after\n${nextMemory}`,
-      ));
+    // T3.2: validate the subagent's <file> block output.
+    const validation = validateDreamOutput(finalText);
+    if (!validation.ok) {
+      task.status = "failed";
+      task.finishedAt = nowIso();
+      task.error = `validation failed: ${validation.reason}`;
+      task.summary = task.error;
+      saveTask(settings.memoryDir, task);
+      return task;
     }
 
-    writeAtomic(p.memoryFile, nextMemory);
-    task.filesTouched.push(p.memoryFile);
-
-    if (result.topics && typeof result.topics === "object") {
-      for (const [name, content] of Object.entries(result.topics)) {
-        if (typeof content !== "string") continue;
-        const full = validateMemoryPath(settings.memoryDir, name);
-        const trimmed = content.trimEnd() + "\n";
-        const tripTopic = memoryTripwire(trimmed);
-        if (!tripTopic.ok) {
-          appendError(settings.memoryDir, runId,
-            new Error(`topic ${name} rejected: ${tripTopic.reason}`));
-          continue;
-        }
-        writeAtomic(full, trimmed);
-        task.filesTouched.push(full);
+    // T3.5: for dry-run, emit a diff and return without writing anything.
+    if (options.dryRun) {
+      const diff: string[] = [];
+      for (const { path: filePath, fact } of validation.facts) {
+        const target = join(settings.memoryDir, filePath);
+        const before = existsSync(target) ? readFileSync(target, "utf8") : "(new file)";
+        const after = serializeFact(fact);
+        diff.push(`--- ${filePath} (current)\n${before}\n+++ ${filePath} (proposed)\n${after}\n`);
       }
+      task.status = "completed";
+      task.finishedAt = nowIso();
+      task.summary = diff.join("\n---\n");
+      task.dryRun = true;
+      saveTask(settings.memoryDir, task);
+      return task;
     }
-    if (Array.isArray(result.deleteTopics)) {
-      for (const name of result.deleteTopics) {
-        if (typeof name !== "string") continue;
-        const full = validateMemoryPath(settings.memoryDir, name);
-        try { fs.rmSync(full, { force: true }); } catch { /* already gone */ }
-        task.filesTouched.push(full);
+
+    // T3.2 / real run: write the validated fact files.
+    for (const { path: filePath, fact } of validation.facts) {
+      const content = serializeFact(fact);
+      const tripwire = memoryTripwire(content);
+      if (!tripwire.ok) {
+        appendError(settings.memoryDir, runId,
+          new Error(`fact ${filePath} rejected: ${tripwire.reason}`));
+        continue;
       }
+      const full = validateMemoryPath(settings.memoryDir, filePath);
+      writeAtomic(full, content + "\n");
+      task.filesTouched.push(full);
     }
+
+    // T3.6: evict oldest fact files when over the topic-count or byte cap.
+    runEviction(settings.memoryDir, {
+      maxTopics: settings.maxTopics ?? 20,
+      maxTotalBytes: settings.maxMemoryBytes ?? 512 * 1024,
+    });
 
     task.status = "completed";
     task.finishedAt = nowIso();
-    task.summary = typeof result.summary === "string"
-      ? result.summary
-      : `Reviewed ${sessions.length} sessions.`;
+    task.summary = `Reviewed ${sessions.length} sessions; wrote ${task.filesTouched.length} fact file(s).`;
     saveTask(settings.memoryDir, task);
     writeJsonAtomic(p.stateFile, {
       ...state,
@@ -1365,7 +1402,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const { block, topicNames } = buildMemoryInjectionBlock(memoryMd, settings);
+    const query = (event as any).prompt ?? "";
+    const { block, topicNames } = buildMemoryInjectionBlock(memoryMd, settings, query);
     const hash = sha1(block);
 
     if (settings.injectMode === "systemPrompt" && settings.injectModeCacheBustingAcknowledged) {
