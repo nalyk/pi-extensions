@@ -27,7 +27,7 @@ import {
   resolve,
 } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { activeToolsFor, ALL_ORCHESTRATOR_TOOLS, type OrchestratorMode } from "./tool-sets";
+import { setMode as setOrchestratorMode } from "./mode-guard";
 import { createDraftRegistry } from "../_lib";
 
 // =============================================================================
@@ -370,16 +370,17 @@ function maybeSnapshot(pi: ExtensionAPI, terminal = false): void {
   else markMutated(pi);
 }
 
-function syncActiveTools(pi: ExtensionAPI): void {
+function syncActiveTools(_pi: ExtensionAPI): void {
+  // Cache-stable mode tracking. All orchestrator tools stay registered;
+  // the tool_call PreToolUse guard (added in Task 1.4) blocks
+  // GOAL_ACTIVE_ONLY tools when state.goal is absent/complete/abandoned.
+  // Mutating setActiveTools here would fragment the prompt cache.
   const status = state.goal?.status;
-  const mode: OrchestratorMode =
+  const mode =
     !state.goal || status === "complete" || status === "abandoned"
       ? "idle"
       : "goal_active";
-  const current = pi.getActiveTools();
-  const nonOurs = current.filter((n) => !ALL_ORCHESTRATOR_TOOLS.includes(n));
-  const ours = activeToolsFor(mode);
-  pi.setActiveTools([...nonOurs, ...ours]);
+  setOrchestratorMode(mode);
 }
 
 function reconstruct(ctx: ExtensionContext, pi: ExtensionAPI) {
