@@ -43,3 +43,18 @@ export function isToolAllowedIn(toolName: string, m: OrchestratorMode): boolean 
   if (m === "goal_active") return true;
   return !GOAL_ONLY.has(toolName);
 }
+
+export interface ToolCallBlock {
+  block: true;
+  reason: string;
+}
+
+export function evaluateToolCall(toolName: string): ToolCallBlock | undefined {
+  if (isToolAllowedIn(toolName, currentMode())) return undefined;
+  return {
+    block: true,
+    reason:
+      `Tool ${toolName} requires an active /goal. Current mode: ${currentMode()}. ` +
+      "Propose a goal via create_goal_draft and confirm with /goal accept <token>.",
+  };
+}

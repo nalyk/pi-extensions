@@ -27,7 +27,10 @@ import {
   resolve,
 } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { setMode as setOrchestratorMode } from "./mode-guard";
+import {
+  setMode as setOrchestratorMode,
+  evaluateToolCall,
+} from "./mode-guard";
 import { createDraftRegistry } from "../_lib";
 
 // =============================================================================
@@ -2810,6 +2813,15 @@ export default function (pi: ExtensionAPI) {
         terminate: true,
       };
     },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Cache-stable mode gate: block GOAL_ACTIVE_ONLY tools when mode is idle.
+  // Replaces the legacy pi.setActiveTools() visibility flip in syncActiveTools.
+  // ---------------------------------------------------------------------------
+  pi.on("tool_call", (event) => {
+    const decision = evaluateToolCall(event.toolName);
+    if (decision) return decision;
   });
 
   // ---------------------------------------------------------------------------

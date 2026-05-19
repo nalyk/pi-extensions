@@ -5,6 +5,7 @@ import {
   isToolAllowedIn,
   IDLE_ONLY,
   GOAL_ACTIVE_ONLY,
+  evaluateToolCall,
 } from "./mode-guard";
 
 describe("mode-guard", () => {
@@ -46,5 +47,30 @@ describe("mode-guard", () => {
   it("returns true for unknown tool names (not our concern)", () => {
     expect(isToolAllowedIn("Read", "idle")).toBe(true);
     expect(isToolAllowedIn("Bash", "goal_active")).toBe(true);
+  });
+});
+
+describe("evaluateToolCall", () => {
+  beforeEach(() => setMode("idle"));
+
+  it("allows TaskList in idle", () => {
+    expect(evaluateToolCall("TaskList")).toBeUndefined();
+  });
+
+  it("blocks TaskCreate in idle with a structured reason", () => {
+    const r = evaluateToolCall("TaskCreate");
+    expect(r).toEqual({
+      block: true,
+      reason: expect.stringContaining("requires an active /goal"),
+    });
+  });
+
+  it("allows TaskCreate in goal_active", () => {
+    setMode("goal_active");
+    expect(evaluateToolCall("TaskCreate")).toBeUndefined();
+  });
+
+  it("ignores foreign tools", () => {
+    expect(evaluateToolCall("Bash")).toBeUndefined();
   });
 });
