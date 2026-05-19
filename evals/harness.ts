@@ -22,6 +22,7 @@ type SessionEntry = CustomEntry | MessageEntry;
 
 interface FakeSessionManager {
   getBranch(): SessionEntry[];
+  getSessionFile?(): string;
 }
 
 interface FakeRegistered {
@@ -54,6 +55,7 @@ export function createFakePi(opts: { cwd?: string } = {}): FakePi {
 
   const sessionManager: FakeSessionManager = {
     getBranch: () => entries.slice(),
+    getSessionFile: () => "fake-session-file",
   };
 
   const pi: FakePi = {
@@ -128,11 +130,13 @@ export function createFakePi(opts: { cwd?: string } = {}): FakePi {
 
     emit: async (eventName: string, event: any, ctx: any = { hasUI: false, cwd: opts.cwd ?? process.cwd(), sessionManager }) => {
       const handlers = eventHandlers.get(eventName) ?? [];
-      let last: any;
       for (const h of handlers) {
-        last = await h(event, ctx);
+        const result = await h(event, ctx);
+        if (result !== undefined) {
+          return result;
+        }
       }
-      return last;
+      return undefined;
     },
   } as unknown as FakePi;
 
