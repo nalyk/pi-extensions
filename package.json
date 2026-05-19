@@ -28,7 +28,8 @@
       "./recap/index.ts",
       "./dream/index.ts",
       "./pi-orchestrator/index.ts",
-      "./pi-subagent/index.ts"
+      "./pi-subagent/index.ts",
+      "./pi-sandbox/index.ts"
     ]
   },
   "peerDependencies": {
