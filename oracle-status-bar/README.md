@@ -21,6 +21,7 @@ A dual-line animated status bar that replaces pi's default footer with a panoram
 | `full` | `max` | Switch to full dual-line mode (default) |
 | `stats` | `status` | Show a detailed session-stats overlay |
 | `dashboard` | `dash` | Open the expanded interactive dashboard |
+| `export-trace` | — | Write all Trace events to a JSONL file (default `./oracle-trace-<ts>.jsonl`) |
 
 ## Theme integration
 
