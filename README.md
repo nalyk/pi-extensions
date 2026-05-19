@@ -2,13 +2,6 @@
 
 A personal collection of four extensions for [pi-coding-agent](https://github.com/earendil-works/pi). Bundled as a single [pi package](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md) so one install pulls everything.
 
-## v0.2 breaking changes
-
-- **recap**: auto-summarize is now **OFF** by default. Hook into pi's `session_before_compact` instead of an idle timer. Enable with `/recap auto on`. Resume now injects a structured `SessionCheckpoint` wrapped in `<untrusted-content>` instead of writing prose to the editor.
-- **dream**: default injection mode is now **`customMessage`** (cache-safe), not `systemPrompt`. Opting back into `systemPrompt` requires `injectModeCacheBustingAcknowledged: true` in settings. Memory files now use **YAML frontmatter** (`MemoryFact` schema); old prose memory files are silently ignored on retrieval.
-- **pi-orchestrator**: tools are now **mode-gated** (idle/planning/goal_active). Goal creation requires a per-goal **budget** (`maxContinuations`, `maxWallClockMs`, `maxCostUsd`, `checkpointEvery`). Goal create and completion go through **draft → `/goal accept`** ratification. The `TodoWrite` tool has been **removed**; use `TaskCreate`/`TaskUpdate`/`TaskComplete` instead. `/goal resume` no longer silently resets the budget — extend explicitly via `/goal budget set` first.
-- **shared `_lib/`** added: `wrapUntrusted` envelope, aggregated `Trace` channel, `createDraftRegistry`, cache-aware cost helpers.
-
 | Extension | What it adds |
 |---|---|
 | [`oracle-status-bar/`](./oracle-status-bar/) | Animated dual-line status bar with context-pressure colour shifts, token-velocity sparkline, cost projection, and an interactive dashboard overlay. Slash: `/oracle`. |
@@ -34,6 +27,24 @@ pi install ./pi-extensions
 ```
 
 After install, restart `pi` (or run `/reload`) and the four extensions become available.
+
+## Update an already-installed package
+
+Re-running the install command pulls the latest commit from the source you originally used:
+
+```bash
+# If you installed straight from GitHub, re-run the same command — pi refetches
+pi install git:github.com/nalyk/pi-extensions
+
+# Pinned to a tag? Bump to the new tag explicitly
+pi install git:github.com/nalyk/pi-extensions@v0.3.0
+
+# Installed from a local clone? Pull, then re-install
+cd /path/to/pi-extensions && git pull
+pi install /path/to/pi-extensions
+```
+
+After updating, restart `pi` (or run `/reload`) so the new code is picked up. `pi config` reflects any newly added extensions; toggle them on as needed.
 
 ## Enable / disable individual extensions
 
