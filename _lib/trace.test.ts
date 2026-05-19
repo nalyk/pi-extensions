@@ -85,6 +85,26 @@ describe("Trace", () => {
     expect(JSON.parse(lines[1])).toMatchObject({ type: "turn_end", turnIndex: 0 });
     expect(jsonl.endsWith("\n")).toBe(true);
   });
+
+  it("summary returns a human-readable line under 200 chars", () => {
+    const trace = new Trace();
+    trace.record({
+      type: "turn_end",
+      ts: 1000,
+      turnIndex: 0,
+      durationMs: 500,
+      usage: {
+        input: 1000, output: 200, cacheRead: 3000, cacheWrite: 0,
+        totalTokens: 4200,
+        cost: { input: 0.01, output: 0.005, cacheRead: 0.003, cacheWrite: 0, total: 0.018 },
+      },
+    });
+    const s = trace.summary();
+    expect(s).toMatch(/turns=1/);
+    expect(s).toMatch(/cache-hit=75%/);
+    expect(s).toMatch(/cost=\$0\.018/);
+    expect(s.length).toBeLessThan(200);
+  });
 });
 
 function u(input: number, output: number, cacheRead = 0, cacheWrite = 0) {

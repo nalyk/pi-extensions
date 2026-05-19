@@ -105,4 +105,17 @@ export class Trace {
   toJsonl(): string {
     return this.buf.map((e) => JSON.stringify(e)).join("\n") + (this.buf.length ? "\n" : "");
   }
+
+  summary(): string {
+    const r = this.rollup();
+    return [
+      `turns=${r.turnCount}`,
+      `tools=${r.toolCallCount}`,
+      `errors=${r.toolErrorCount}`,
+      `cache-hit=${(r.cacheHitRate * 100).toFixed(0)}%`,
+      `in=${r.totalInput}`,
+      `out=${r.totalOutput}`,
+      `cost=$${r.totalCostUsd.toFixed(4)}`,
+    ].join(" ");
+  }
 }
