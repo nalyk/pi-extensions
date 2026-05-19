@@ -9,7 +9,14 @@ export interface Usage {
 
 export type TraceEvent =
   | { type: "turn_start"; ts: number; turnIndex: number }
-  | { type: "turn_end"; ts: number; turnIndex: number; durationMs: number; usage: Usage }
+  | {
+      type: "turn_end";
+      ts: number;
+      turnIndex: number;
+      durationMs: number;
+      usage: Usage;
+      toolsHash?: string;
+    }
   | { type: "tool_start"; ts: number; toolCallId: string; toolName: string }
   | { type: "tool_end"; ts: number; toolCallId: string; toolName: string; isError: boolean; durationMs: number }
   | { type: "compaction"; ts: number; tokensBefore: number }

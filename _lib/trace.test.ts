@@ -105,6 +105,27 @@ describe("Trace", () => {
     expect(s).toMatch(/cost=\$0\.018/);
     expect(s.length).toBeLessThan(200);
   });
+
+  it("turn_end events accept an optional toolsHash", () => {
+    const trace = new Trace();
+    trace.record({
+      type: "turn_end",
+      ts: 1000,
+      turnIndex: 0,
+      durationMs: 100,
+      toolsHash: "sha1:deadbeef",
+      usage: {
+        input: 10, output: 5, cacheRead: 0, cacheWrite: 0,
+        totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    });
+    const evt = trace.snapshot()[0];
+    expect(evt.type).toBe("turn_end");
+    if (evt.type === "turn_end") {
+      expect(evt.toolsHash).toBe("sha1:deadbeef");
+    }
+  });
 });
 
 function u(input: number, output: number, cacheRead = 0, cacheWrite = 0) {
