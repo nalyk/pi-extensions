@@ -29,7 +29,8 @@
       "./dream/index.ts",
       "./pi-orchestrator/index.ts",
       "./pi-subagent/index.ts",
-      "./pi-sandbox/index.ts"
+      "./pi-sandbox/index.ts",
+      "./pi-skills/index.ts"
     ]
   },
   "peerDependencies": {
