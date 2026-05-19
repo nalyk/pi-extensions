@@ -46,6 +46,23 @@ describe("Trace", () => {
     expect(r.totalCacheWrite).toBe(5);
     expect(r.cacheHitRate).toBeCloseTo(120 / (150 + 120));
   });
+
+  it("records mode_denied events and surfaces them in rollup", () => {
+    const trace = new Trace();
+    trace.record({
+      type: "mode_denied",
+      ts: Date.now(),
+      toolName: "TaskCreate",
+      mode: "idle",
+    });
+    const events = trace.snapshot();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "mode_denied",
+      toolName: "TaskCreate",
+      mode: "idle",
+    });
+  });
 });
 
 function u(input: number, output: number, cacheRead = 0, cacheWrite = 0) {

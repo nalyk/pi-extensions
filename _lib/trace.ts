@@ -13,7 +13,8 @@ export type TraceEvent =
   | { type: "tool_start"; ts: number; toolCallId: string; toolName: string }
   | { type: "tool_end"; ts: number; toolCallId: string; toolName: string; isError: boolean; durationMs: number }
   | { type: "compaction"; ts: number; tokensBefore: number }
-  | { type: "approval_pause"; ts: number; reason: string };
+  | { type: "approval_pause"; ts: number; reason: string }
+  | { type: "mode_denied"; ts: number; toolName: string; mode: "idle" | "goal_active" };
 
 export interface TraceRollup {
   turnCount: number;
@@ -26,6 +27,7 @@ export interface TraceRollup {
   toolCallCount: number;
   toolErrorCount: number;
   lastTurnEndTs: number | null;
+  modeDeniedCount: number;
 }
 
 export interface TraceOptions {
@@ -66,6 +68,7 @@ export class Trace {
     let toolCallCount = 0;
     let toolErrorCount = 0;
     let lastTurnEndTs: number | null = null;
+    let modeDeniedCount = 0;
     for (const e of this.buf) {
       if (e.type === "turn_end") {
         turnCount++;
@@ -78,6 +81,8 @@ export class Trace {
       } else if (e.type === "tool_end") {
         toolCallCount++;
         if (e.isError) toolErrorCount++;
+      } else if (e.type === "mode_denied") {
+        modeDeniedCount++;
       }
     }
     const reads = totalCacheRead;
@@ -93,6 +98,7 @@ export class Trace {
       toolCallCount,
       toolErrorCount,
       lastTurnEndTs,
+      modeDeniedCount,
     };
   }
 }

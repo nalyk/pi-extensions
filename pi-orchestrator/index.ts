@@ -30,8 +30,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import {
   setMode as setOrchestratorMode,
   evaluateToolCall,
+  currentMode,
 } from "./mode-guard";
-import { createDraftRegistry } from "../_lib";
+import { createDraftRegistry, getSharedTrace } from "../_lib";
 
 // =============================================================================
 // Constants
@@ -2821,7 +2822,15 @@ export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------------------
   pi.on("tool_call", (event) => {
     const decision = evaluateToolCall(event.toolName);
-    if (decision) return decision;
+    if (decision) {
+      getSharedTrace(pi).record({
+        type: "mode_denied",
+        ts: Date.now(),
+        toolName: event.toolName,
+        mode: currentMode(),
+      });
+      return decision;
+    }
   });
 
   // ---------------------------------------------------------------------------
