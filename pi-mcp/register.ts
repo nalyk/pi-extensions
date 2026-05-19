@@ -22,7 +22,7 @@ export async function registerMcpTools(
       label: `${serverName}: ${t.name}`,
       description: trustLine,
       parameters: asTypeBoxParameters(t.inputSchema) as never,
-      async execute(_id, params) {
+      async execute(_id: string, params: Record<string, unknown>) {
         const r = await client.callTool(t.name, params as Record<string, unknown>);
         const text = (r.content[0] as any)?.text ?? JSON.stringify(r.content);
         return {
