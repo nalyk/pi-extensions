@@ -52,10 +52,27 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { getSharedTrace, type TraceRollup } from "../_lib";
+import { getSharedTrace, readOrchestratorMode, type TraceRollup } from "../_lib";
 import { startAnimationLoop } from "./animation";
 import { projectMonthly } from "./projection";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
+
+// ═════════════════════════════════════════════════════════════════════════════
+// DASHBOARD LINE
+// ═════════════════════════════════════════════════════════════════════════════
+
+export interface DashboardLineInput {
+  mode: "idle" | "goal_active" | string;
+  trace: TraceRollup;
+  width: number;
+}
+
+export function renderDashboardLine(input: DashboardLineInput): string {
+  const pct = (input.trace.cacheHitRate * 100).toFixed(0);
+  const cost = input.trace.totalCostUsd.toFixed(4);
+  const line = `mode: ${input.mode} | cache-hit: ${pct}% | cost: $${cost} | denied: ${input.trace.modeDeniedCount}`;
+  return line.length > input.width ? line.slice(0, input.width) : line;
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // CONSTANTS
@@ -504,6 +521,7 @@ class DashboardOverlay implements Component {
     private cachedBranch: string | undefined,
     private branchDirty: boolean,
     private oracleState: OracleState | undefined,
+    private pi: ExtensionAPI,
   ) {}
 
   invalidate(): void {
@@ -546,6 +564,13 @@ class DashboardOverlay implements Component {
     // Header
     out.push(thm.fg("accent", `  ⚡ Oracle Dashboard`));
     out.push(thm.fg("dim", `  ${sep}`));
+
+    // Orchestrator mode summary line
+    {
+      const orchMode = readOrchestratorMode(this.pi);
+      const traceRollup = this.oracleState?.lastRollup ?? getSharedTrace(this.pi).rollup();
+      out.push(`  ${renderDashboardLine({ mode: orchMode, trace: traceRollup, width: W - 2 })}`);
+    }
 
     // Model + Activity
     const modelLine = model
@@ -1137,6 +1162,7 @@ export default function (pi: ExtensionAPI) {
           cachedBranch,
           branchDirty,
           state,
+          pi,
         );
 
         // Poll for live updates inside the dashboard and always clean up.

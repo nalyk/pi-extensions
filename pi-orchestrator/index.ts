@@ -32,7 +32,7 @@ import {
   evaluateToolCall,
   currentMode,
 } from "./mode-guard";
-import { createDraftRegistry, getSharedTrace } from "../_lib";
+import { createDraftRegistry, getSharedTrace, publishOrchestratorMode } from "../_lib";
 
 // =============================================================================
 // Constants
@@ -1788,6 +1788,8 @@ const DELETION_REASON_ENUM = StringEnum([
 // Default export: register everything
 // =============================================================================
 export default function (pi: ExtensionAPI) {
+  publishOrchestratorMode(pi, () => currentMode());
+
   // Custom message renderer for goal banner.
   pi.registerMessageRenderer("goal", (message, _opts, theme) => {
     const text = typeof message.content === "string"
