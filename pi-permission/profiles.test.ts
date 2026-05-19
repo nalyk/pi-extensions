@@ -27,11 +27,30 @@ describe("permission profiles", () => {
     const d = decide("Bash", { command: "ls" }, "read-only");
     expect(d.type).toBe("deny");
     if (d.type === "deny") {
-      expect(d.reason).toMatch(/read-only profile/i);
+      expect(d.reason).toMatch(/read-only/i);
+    }
+  });
+});
+
+describe("planning profile", () => {
+  it("denies Write/Edit/Bash", () => {
+    expect(decide("Write", { path: "x" }, "planning").type).toBe("deny");
+    expect(decide("Edit", { path: "x" }, "planning").type).toBe("deny");
+    expect(decide("Bash", { command: "ls" }, "planning").type).toBe("deny");
+  });
+
+  it("allows Read/Grep/Glob/LS/WebFetch/WebSearch", () => {
+    for (const t of ["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch"]) {
+      expect(decide(t, {}, "planning").type).toBe("allow");
     }
   });
 
-  it("PROFILES enumerates all three names", () => {
-    expect(PROFILES).toEqual(["read-only", "workspace-write", "danger"]);
+  it("allows propose_plan_draft and read_active_plan", () => {
+    expect(decide("propose_plan_draft", {}, "planning").type).toBe("allow");
+    expect(decide("read_active_plan", {}, "planning").type).toBe("allow");
+  });
+
+  it("PROFILES enumerates four names including planning", () => {
+    expect(PROFILES).toEqual(["read-only", "workspace-write", "danger", "planning"]);
   });
 });
