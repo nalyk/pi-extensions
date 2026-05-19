@@ -53,9 +53,28 @@ import type {
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { getSharedTrace, readOrchestratorMode, type TraceRollup } from "../_lib";
+import { writeFile, mkdir } from "node:fs/promises";
+import { dirname, resolve as pathResolve } from "node:path";
+import type { Trace } from "../_lib/trace";
 import { startAnimationLoop } from "./animation";
 import { projectMonthly } from "./projection";
 import { createOracleState, disposeOracleState, type OracleState } from "./state";
+
+// ═════════════════════════════════════════════════════════════════════════════
+// TRACE EXPORT
+// ═════════════════════════════════════════════════════════════════════════════
+
+export interface WriteTraceResult {
+  path: string;
+  events: number;
+}
+
+export async function writeTraceExport(trace: Trace, target: string): Promise<WriteTraceResult> {
+  const abs = pathResolve(target);
+  await mkdir(dirname(abs), { recursive: true });
+  await writeFile(abs, trace.toJsonl(), "utf8");
+  return { path: abs, events: trace.snapshot().length };
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // DASHBOARD LINE
@@ -1066,7 +1085,11 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════════════════════════════════════════
 
   pi.registerCommand("oracle", {
-    description: "Toggle the Oracle status bar: on/off, minimal, full, stats, dashboard",
+    description: "Toggle the Oracle status bar: on/off, minimal, full, stats, dashboard, export-trace",
+    getArgumentCompletions: (prefix: string) =>
+      ["minimal", "full", "stats", "dashboard", "export-trace"]
+        .filter((v) => v.startsWith(prefix))
+        .map((value) => ({ value, label: value })),
     handler: async (args, cmdCtx) => {
       const arg = args.trim().toLowerCase();
 
@@ -1223,7 +1246,17 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      cmdCtx.ui.notify("Usage: /oracle [minimal|full|stats|dashboard]", "warning");
+      if (arg === "export-trace") {
+        const tail = args.trim().slice(arg.length).trim();
+        const target = tail || `oracle-trace-${Date.now()}.jsonl`;
+        const r = await writeTraceExport(getSharedTrace(pi), target);
+        const msg = `Wrote ${r.events} events to ${r.path}`;
+        if (cmdCtx.hasUI) cmdCtx.ui.notify(msg, "info");
+        else process.stdout.write(msg + "\n");
+        return;
+      }
+
+      cmdCtx.ui.notify("Usage: /oracle [minimal|full|stats|dashboard|export-trace]", "warning");
     },
   });
 }
