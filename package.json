@@ -22,6 +22,7 @@
   "pi": {
     "extensions": [
       "./pi-permission/index.ts",
+      "./pi-drafts/index.ts",
       "./oracle-status-bar/index.ts",
       "./recap/index.ts",
       "./dream/index.ts",
