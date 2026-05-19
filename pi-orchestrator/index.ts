@@ -33,6 +33,7 @@ import {
   currentMode,
 } from "./mode-guard";
 import { createDraftRegistry, getSharedTrace, publishOrchestratorMode } from "../_lib";
+import { readDraftRegistry } from "../pi-drafts/registry-host";
 
 // =============================================================================
 // Constants
@@ -2432,6 +2433,9 @@ export default function (pi: ExtensionAPI) {
           maxProperties: 16,
         })
       ),
+      accepted_token: Type.Optional(Type.String({
+        description: "If provided, ratifies a previously proposed ProcessTaskStart draft and executes immediately.",
+      })),
     }),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     prepareArguments(args: any): any {
@@ -2446,7 +2450,31 @@ export default function (pi: ExtensionAPI) {
       return args;
     },
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const p = startProcess(pi, ctx, params as StartProcessInput, signal);
+      const registry = readDraftRegistry(pi);
+
+      if (registry && !params.accepted_token) {
+        const { accepted_token: _omit, ...payload } = params as Record<string, unknown>;
+        const token = registry.propose({ kind: "ProcessTaskStart", payload });
+        pi.appendEntry("pi-draft-event", { event: "proposed", kind: "ProcessTaskStart", token, command: (params as any).command });
+        const msg = `ProcessTaskStart proposed (token ${token}). Run /accept ${token} to execute.`;
+        if (ctx?.hasUI) ctx.ui.notify(msg, "info");
+        return {
+          content: [{ type: "text" as const, text: msg }],
+          details: { token, kind: "ProcessTaskStart", command: (params as any).command },
+        };
+      }
+
+      if (params.accepted_token && registry) {
+        const d = registry.ratify(params.accepted_token);
+        if (!d || d.kind !== "ProcessTaskStart") {
+          throw new Error(`Invalid or expired token for ProcessTaskStart: ${params.accepted_token}`);
+        }
+        const ratified = d.payload as StartProcessInput;
+        const p = startProcess(pi, ctx as ExtensionContext, ratified, signal);
+        return ok(`Process started: ${p.id}`, { proc: clone(p) });
+      }
+
+      const p = startProcess(pi, ctx as ExtensionContext, params as StartProcessInput, signal);
       return ok(
         `Started ${p.id} pid=${p.pid} output=${p.output_file}`,
         { process: clone(p) },
