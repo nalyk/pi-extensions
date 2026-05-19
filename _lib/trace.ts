@@ -101,4 +101,8 @@ export class Trace {
       modeDeniedCount,
     };
   }
+
+  toJsonl(): string {
+    return this.buf.map((e) => JSON.stringify(e)).join("\n") + (this.buf.length ? "\n" : "");
+  }
 }

@@ -63,6 +63,28 @@ describe("Trace", () => {
       mode: "idle",
     });
   });
+
+  it("toJsonl emits one JSON object per line, newline-terminated", () => {
+    const trace = new Trace();
+    trace.record({ type: "turn_start", ts: 1000, turnIndex: 0 });
+    trace.record({
+      type: "turn_end",
+      ts: 2000,
+      turnIndex: 0,
+      durationMs: 1000,
+      usage: {
+        input: 100, output: 50, cacheRead: 200, cacheWrite: 0,
+        totalTokens: 350,
+        cost: { input: 0.001, output: 0.0005, cacheRead: 0.0002, cacheWrite: 0, total: 0.0017 },
+      },
+    });
+    const jsonl = trace.toJsonl();
+    const lines = jsonl.trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0])).toMatchObject({ type: "turn_start", turnIndex: 0 });
+    expect(JSON.parse(lines[1])).toMatchObject({ type: "turn_end", turnIndex: 0 });
+    expect(jsonl.endsWith("\n")).toBe(true);
+  });
 });
 
 function u(input: number, output: number, cacheRead = 0, cacheWrite = 0) {
