@@ -17,10 +17,14 @@
 //         - auto-escalation after repeated failing tool executions.
 //       Nothing auto-downgrades mid-turn; every new user prompt re-
 //       classifies from scratch.
-//   Wire safety: the shared Ollama gateway 500s on `xhigh`/`max` for
-//   qwen38-27b-shared (Jinja template only accepts xhigh/medium/low, and the
-//   gateway rewrites xhigh→max). This router's heaviest REQUESTABLE tier is
-//   `high`; the model's `thinkingLevelMap` clamp is the second safety net.
+//   Tier semantics for THIS model (qwen38-27b-shared): none = reasoning
+//   DISABLED; low/medium = shallow/middle; HIGH IS THE MODEL'S DEFAULT and
+//   the top tier — `max` and `xhigh` are just aliases of `high` (there is
+//   no deeper tier). Wire caveat: the gateway's Jinja template rejects the
+//   literal strings `max`/`xhigh` with HTTP 500 and only parses `high`,
+//   so the router normalizes max/xhigh → high. That normalization is
+//   LOSSLESS: all three spellings land on the same (deepest, native
+//   default) tier.
 //
 // Tiers (ascending): off < low < medium < high
 // Config (env): PI_THINK_ROUTER=<off|on> (default on),
@@ -52,8 +56,9 @@ const tierAbove = (t: Tier): Tier => TIERS[Math.min(tierIndex(t) + 1, TIERS.leng
 // ---------------------------------------------------------------------------
 
 /**
- * "/think:low|medium|high|xhigh" anywhere in the prompt, or the word
- * "ultrathink". xhigh/max map to the heaviest requestable tier.
+ * "/think:low|medium|high|max|xhigh" anywhere in the prompt. For this model
+ * high/max/xhigh are aliases of the same tier (default & top); the router
+ * normalizes to the wire-accepted spelling `high`.
  */
 export function explicitIntent(prompt: string): Tier | null {
   const m = prompt.match(/\/think\s*[:=]\s*([a-z]+)/i);
@@ -266,7 +271,7 @@ export default function (pi: ExtensionAPI) {
     ],
     description:
       "Raise the active model thinking level for subsequent inference steps. Upgrade only " +
-      '(low < medium < high; "xhigh"/"max" map to "high" on this gateway). Resets on the next user prompt. ' +
+      '(none < low < medium < high; high IS the model default/top tier; \'max\'/\'xhigh\' are its aliases and map losslessly to \"high\"). Resets on the next user prompt. ' +
       "Give a short reason (it is written to the session audit log).",
     parameters: Type.Object({
       level: Type.Union([
@@ -308,7 +313,7 @@ export default function (pi: ExtensionAPI) {
       const arg = args.trim();
       if (!arg) {
         out.push(`thinking-router: current=${pi.getThinkingLevel()}  turn-floor=${state.floor}  router=${cfg.enabled ? cfg.model : "off"}`);
-        out.push("tiers: off<low<medium<high (xhigh,max→high; gateway 500s on xhigh/max)");
+        out.push("tiers: none(off)<low<medium<high — high=max=xhigh (model default & top)");;
         return;
       }
       const wanted: Tier | null =
@@ -318,7 +323,7 @@ export default function (pi: ExtensionAPI) {
             ? (arg as Tier)
             : null;
       if (!wanted) {
-        out.push(`unknown level "${arg}". Allowed: low medium high (xhigh, max → high).`);
+        out.push(`unknown level "${arg}". Allowed: off none low medium high max xhigh (high=max=xhigh).`);
       } else if (state.current && ge(state.current, wanted)) {
         out.push(`no downgrade within a turn (current=${state.current}); applies from the next prompt.`);
       } else {

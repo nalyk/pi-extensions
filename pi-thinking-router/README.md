@@ -44,19 +44,26 @@ L3  RUNTIME ESCALATION (one-way ratchet, per turn)
 
 | tier    | when                                                                 |
 | ------- | ---------------------------------------------------------------------- |
+| `off`   | disabled (router never emits it; explicit `/think:off` honored as L0)  |
 | `low`   | show/read file, exact formatting, rename, grep, run test/build/lint     |
-| `medium`| DEFAULT: normal coding, debugging, review, refactors, explanations      |
-| `high`  | race/deadlock, security audit, architecture / blast-radius decisions, repeated failures, adversarial verification |
+| `medium`| normal coding, debugging, review, refactors, explanations (router fallback default) |
+| `high`  | THE MODEL'S DEFAULT AND TOP TIER on qwen38-27b: deep reasoning, race/deadlock, security audit, architecture / blast-radius decisions. `max` and `xhigh` are aliases of `high` — there is no deeper tier |
 
-### Wire safety (verified against this gateway, 2026-08-17)
+### Tier semantics & wire caveat (verified against this gateway, 2026-08-17)
 
-The shared Ollama gateway's `qwen38-27b-shared` chat template only accepts
-`low` / `medium` / `high`-class efforts; `xhigh` and `max` produce a hard
-**HTTP 500** (Jinja `Unexpected reasoning effort max`). See `notes.md` for the
-probe transcript. Therefore this router's heaviest *requestable* tier is
-`high`, and tool-level `xhigh`/`max` map to `high`. Pi's own
-`thinkingLevelMap` clamp on the active model is the second safety net, so the
-extension is safe even if the model's map is narrower.
+On `qwen38-27b-shared` the tier scale is: **`none` = reasoning disabled**, `low`/
+`medium` = shallow/middle, and **`high` = the model's native default and its top
+tier**; `max` and `xhigh` are aliases of `high`, not deeper levels. (You, the
+operator, confirmed this scale.)
+
+The only wire caveat, proven by probe (transcript in `notes.md`): the gateway's
+Jinja template rejects the literal strings `max`/`xhigh` with **HTTP 500**
+(`Unexpected reasoning effort max`) and only parses `high`. So the router
+normalizes `max`/`xhigh` → `high` **losslessly**: all three spellings land on
+the same, deepest, default tier. Nothing is lost — the wire string is just the
+template's accepted spelling. Pi's own `thinkingLevelMap` clamp on the active
+model remains the second safety net, so the extension stays safe even if the
+model's map is narrower.
 
 `off` is requestable by the model API but **the router never emits it** —
 silently switching the main model to no-reasoning would be worse than a
