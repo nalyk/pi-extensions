@@ -30,6 +30,7 @@
       "./pi-orchestrator/index.ts",
       "./pi-subagent/index.ts",
       "./pi-sandbox/index.ts",
+      "./pi-thinking-router/index.ts",
       "./pi-skills/index.ts",
       "./pi-mcp/index.ts"
     ]
